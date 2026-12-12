@@ -938,7 +938,7 @@ class DFlashModel(Qwen3Model):
             if target_arch == "NemotronHForCausalLM":
                 setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
             _orig_cls = self.__class__
-            self.__class__ = target_cls
+            self.__class__ = target_cls  # ty: ignore[invalid-assignment]
             try:
                 target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
             finally:
