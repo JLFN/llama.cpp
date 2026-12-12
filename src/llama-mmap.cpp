@@ -21,6 +21,10 @@
         #if defined(_POSIX_MEMLOCK_RANGE)
             #include <sys/resource.h>
         #endif
+        #if defined(__linux__)
+            #include <sys/syscall.h>
+            #include <sys/uio.h>
+        #endif
     #endif
 #endif
 
@@ -1126,6 +1130,40 @@ void llama_prefetch(llama_memory_ranges mr) {
                 llama_format_win_err(GetLastError()).c_str());
     }
 #else
+#if defined(__linux__) && defined(SYS_process_madvise) && defined(SYS_pidfd_open)
+    static bool use_process_madvise = true;
+    static const int self_pidfd = [] {
+        const int fd = (int) syscall(SYS_pidfd_open, getpid(), 0);
+        if (fd >= 0) {
+            fcntl(fd, F_SETFD, FD_CLOEXEC);
+        }
+        return fd;
+    }();
+    if (use_process_madvise && self_pidfd >= 0 && mr.size() > 1) {
+        constexpr size_t max_iov = 1024;
+        std::vector<struct iovec> iovs(std::min(mr.size(), max_iov));
+        size_t offset = 0;
+        bool ok = true;
+        while (offset < mr.size()) {
+            const size_t n = std::min(mr.size() - offset, max_iov);
+            for (size_t i = 0; i < n; ++i) {
+                iovs[i].iov_base = const_cast<void *>(mr[offset + i].addr);
+                iovs[i].iov_len  = mr[offset + i].size;
+            }
+            if (syscall(SYS_process_madvise, self_pidfd, iovs.data(), n, MADV_WILLNEED, 0) < 0) {
+                if (errno == EPERM || errno == ENOSYS || errno == EINVAL) {
+                    use_process_madvise = false;
+                }
+                ok = false;
+                break;
+            }
+            offset += n;
+        }
+        if (ok) {
+            return;
+        }
+    }
+#endif
     for (const auto & range : mr) {
         // TODO: in a follow-up, use posix_madvise(.., POSIX_MADV_WILLNEED) to match the rest of this file
         if (madvise(const_cast<void *>(range.addr), range.size, MADV_WILLNEED) != 0) {

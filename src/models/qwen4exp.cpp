@@ -485,8 +485,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_tensor * ple_emb = nullptr;
     if (hparams.ple_n_heads > 0) {
         ple_emb = build_inp_ple(mctx_hyb);
-        // make sure ple_emb and build_inp_embd are in the same graph split
-        ggml_build_forward_expand(gf, ple_emb);
+        if (ple_emb->op != GGML_OP_NONE) {
+            // make sure ple_emb and build_inp_embd are in the same graph split
+            ggml_build_forward_expand(gf, ple_emb);
+        }
     }
 
     ggml_tensor * inpL = build_inp_embd(model.tok_embd);
@@ -1570,7 +1572,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 
 class llm_graph_input_qwen4exp_ple : public llm_graph_input_i {
 public:
-    llm_graph_input_qwen4exp_ple(const llama_model & model,
+    llm_graph_input_qwen4exp_ple(const llama_model_qwen4exp & model,
                         const llama_kv_cache_context * mctx) : model(model), mctx(mctx) {}
     virtual ~llm_graph_input_qwen4exp_ple() = default;
 
@@ -1578,18 +1580,26 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = params.mctx ? static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn() : nullptr;
+        if (emb != nullptr) {
+            return emb->ne[1] == params.ubatch.n_tokens;
+        }
         return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
     }
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    ggml_tensor * emb  = nullptr;   // F32 [ple_head_dim * ple_n_heads, n_tokens] (host-gathered decode path)
 
-    const llama_model & model;
+    const llama_model_qwen4exp & model;
 
     // the predecessor tokens live in the attention KV cells (ext.tok), or in the ubatch if there is no memory
     const llama_kv_cache_context * mctx;
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+    std::vector<int32_t>     idx;
+    std::vector<int64_t>     ctx;
+    std::vector<int32_t>     miss_rows;
+    std::vector<float>       gathered;
 };
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -1613,7 +1623,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t eos      = hparams.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
 
-    std::vector<int32_t> idx(n_heads * n_tokens);
+    idx.resize(n_heads * n_tokens);
+    ctx.resize(n_gram);
 
     for (int64_t i = 0; i < n_tokens; ++i) {
         // the preceding tokens would be ambiguous, see get_prev_tokens()
@@ -1641,7 +1652,6 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         // an EOS in the window resets everything at or before it
         // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
         // the EOS of the token itself does not cut its own context, as in the reference
-        std::vector<int64_t> ctx(n_gram);
         ctx[0] = tok_of(i);
         bool cut = false;
         for (int64_t s = 1; s < n_gram; ++s) {
@@ -1665,13 +1675,71 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
-    {
-        ggml_tensor * ple = model.per_layer_tok_embd;
+    ggml_tensor * ple = model.per_layer_tok_embd;
+    const bool prefetch = model.can_prefetch.count(ple);
 
-        const bool prefetch = model.can_prefetch.count(ple);
-        if (prefetch) {
-            llama_prefetch_rows(ple, idx.data(), idx.size());
+    if (emb != nullptr) {
+        if (!ple || !ple->data || !ple->buffer || !ggml_backend_buffer_is_host(ple->buffer)) {
+            return;
         }
+        const int64_t head_dim = hparams.ple_head_dim;
+        gathered.resize(idx.size() * (size_t) head_dim);
+        miss_rows.clear();
+
+        if (n_tokens <= 32) {
+            auto & cache = model.ple_cache;
+            std::lock_guard<std::mutex> lock(cache.mtx);
+            if (cache.keys.empty()) {
+                cache.keys.assign(llama_model_qwen4exp::ple_row_cache::SIZE, -1);
+                cache.vals.resize((size_t) llama_model_qwen4exp::ple_row_cache::SIZE * (size_t) head_dim);
+            }
+
+            if (prefetch) {
+                for (const int32_t row_id : idx) {
+                    const uint32_t slot = ((uint32_t) row_id * 2654435761u) & (llama_model_qwen4exp::ple_row_cache::SIZE - 1);
+                    if (cache.keys[slot] != row_id) {
+                        miss_rows.push_back(row_id);
+                    }
+                }
+                if (!miss_rows.empty()) {
+                    llama_prefetch_rows(ple, miss_rows.data(), miss_rows.size());
+                }
+            }
+
+            for (size_t k = 0; k < idx.size(); ++k) {
+                const int32_t row_id = idx[k];
+                const uint32_t slot = ((uint32_t) row_id * 2654435761u) & (llama_model_qwen4exp::ple_row_cache::SIZE - 1);
+                uint16_t * slot_ptr = cache.vals.data() + (size_t) slot * (size_t) head_dim;
+                if (cache.keys[slot] != row_id) {
+                    std::memcpy(slot_ptr, (const char *) ple->data + (size_t) row_id * ple->nb[1],
+                                (size_t) head_dim * sizeof(uint16_t));
+                    cache.keys[slot] = row_id;
+                }
+                ggml_bf16_to_fp32_row((const ggml_bf16_t *) slot_ptr, gathered.data() + k * (size_t) head_dim, head_dim);
+            }
+        } else {
+            if (prefetch) {
+                llama_prefetch_rows(ple, idx.data(), idx.size());
+            }
+            for (size_t k = 0; k < idx.size(); ++k) {
+                const auto * src = (const ggml_bf16_t *) ((const char *) ple->data + (size_t) idx[k] * ple->nb[1]);
+                ggml_bf16_to_fp32_row(src, gathered.data() + k * (size_t) head_dim, head_dim);
+            }
+        }
+
+        if (model.per_layer_tok_embd_s) {
+            const float scale = model.per_layer_tok_embd_scale;
+            for (float & v : gathered) {
+                v *= scale;
+            }
+        }
+
+        ggml_backend_tensor_set(emb, gathered.data(), 0, gathered.size() * sizeof(float));
+        return;
+    }
+
+    if (prefetch) {
+        llama_prefetch_rows(ple, idx.data(), idx.size());
     }
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
@@ -1723,7 +1791,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     const int64_t n_heads = hparams.ple_n_heads;
 
     // the attention cells see every ubatch regardless of the layer types
-    auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb ? mctx_hyb->get_attn() : nullptr);
+    auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(
+        static_cast<const llama_model_qwen4exp &>(model), mctx_hyb ? mctx_hyb->get_attn() : nullptr);
+
+    const bool host_gather = model.per_layer_tok_embd &&
+        model.per_layer_tok_embd->type == GGML_TYPE_BF16 &&
+        (!model.per_layer_tok_embd->buffer || ggml_backend_buffer_is_host(model.per_layer_tok_embd->buffer));
+    if (host_gather) {
+        ple_inp->emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim * n_heads, n_tokens);
+        ggml_set_input(ple_inp->emb);
+        ggml_tensor * emb = ple_inp->emb;
+        res->add_input(std::move(ple_inp));
+        cb(emb, "ple_embd", -1);
+        return emb;
+    }
 
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);

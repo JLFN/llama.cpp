@@ -16493,6 +16493,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 4, true, false, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
 
+    // q8_0/q8_0 fattn-vec multi-column and sparse cases for hs 128/256, kv >= 1024, nb 1..8
+    for (int hs : { 128, 256 }) {
+        for (int kv : { 1024, 4096, 8192 }) {
+            for (bool mask : { false, true }) {
+                for (int nb = 1; nb <= 8; ++nb) {
+                    test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, { 8, 1}, kv, nb, mask, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+                }
+            }
+        }
+    }
+    for (int kv : { 4096, 8192 }) {
+        for (int nb = 1; nb <= 8; ++nb) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
+        }
+    }
+
     // flash attention over a list of K/V rows per slice (unified KV cache)
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 257, 3, 2, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 257, 256, 2, GGML_TYPE_F16, true));

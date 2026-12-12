@@ -15,6 +15,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -1705,6 +1706,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+        // cumulative draft-path probability gate; 0 disables
+        const float p_cum_min = [] {
+            const char * e = std::getenv("Q4_DFLASH_P_CUM_MIN");
+            return e ? std::strtof(e, nullptr) : 0.30f;
+        }();
 
         batch.clear();
 
@@ -1772,6 +1778,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
 
+            float cum_p = 1.0f;
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
@@ -1788,7 +1795,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
                         sum += probs[k];
                     }
-                    if (1.0f / sum < params.p_min) {
+                    const float p_i = 1.0f / sum;
+                    if (p_i < params.p_min) {
+                        break;
+                    }
+                    cum_p *= p_i;
+                    if (p_cum_min > 0.0f && cum_p < p_cum_min) {
                         break;
                     }
                     for (int32_t k = 0; k < top_k; ++k) {
