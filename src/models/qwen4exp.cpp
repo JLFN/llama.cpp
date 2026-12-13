@@ -2,10 +2,24 @@
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "../../ggml/src/ggml-quants.h"
 
 #include <algorithm>
 #include <cinttypes>
 #include <cstring>
+
+static void qwen4exp_ple_row_f32(ggml_type type, const void * src, float * dst, int64_t n) {
+    switch (type) {
+        case GGML_TYPE_BF16:
+            ggml_bf16_to_fp32_row((const ggml_bf16_t *) src, dst, n);
+            break;
+        case GGML_TYPE_IQ4_NL:
+            dequantize_row_iq4_nl((const block_iq4_nl *) src, dst, n);
+            break;
+        default:
+            throw std::runtime_error(format("qwen4exp: unsupported PLE row type %s", ggml_type_name(type)));
+    }
+}
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -1709,21 +1723,22 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             for (size_t k = 0; k < idx.size(); ++k) {
                 const int32_t row_id = idx[k];
                 const uint32_t slot = ((uint32_t) row_id * 2654435761u) & (llama_model_qwen4exp::ple_row_cache::SIZE - 1);
-                uint16_t * slot_ptr = cache.vals.data() + (size_t) slot * (size_t) head_dim;
+                float * slot_ptr = cache.vals.data() + (size_t) slot * (size_t) head_dim;
                 if (cache.keys[slot] != row_id) {
-                    std::memcpy(slot_ptr, (const char *) ple->data + (size_t) row_id * ple->nb[1],
-                                (size_t) head_dim * sizeof(uint16_t));
+                    qwen4exp_ple_row_f32(ple->type,
+                            (const char *) ple->data + (size_t) row_id * ple->nb[1], slot_ptr, head_dim);
                     cache.keys[slot] = row_id;
                 }
-                ggml_bf16_to_fp32_row((const ggml_bf16_t *) slot_ptr, gathered.data() + k * (size_t) head_dim, head_dim);
+                std::memcpy(gathered.data() + k * (size_t) head_dim, slot_ptr,
+                        (size_t) head_dim * sizeof(float));
             }
         } else {
             if (prefetch) {
                 llama_prefetch_rows(ple, idx.data(), idx.size());
             }
             for (size_t k = 0; k < idx.size(); ++k) {
-                const auto * src = (const ggml_bf16_t *) ((const char *) ple->data + (size_t) idx[k] * ple->nb[1]);
-                ggml_bf16_to_fp32_row(src, gathered.data() + k * (size_t) head_dim, head_dim);
+                const auto * src = (const char *) ple->data + (size_t) idx[k] * ple->nb[1];
+                qwen4exp_ple_row_f32(ple->type, src, gathered.data() + k * (size_t) head_dim, head_dim);
             }
         }
 
@@ -1795,7 +1810,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
         static_cast<const llama_model_qwen4exp &>(model), mctx_hyb ? mctx_hyb->get_attn() : nullptr);
 
     const bool host_gather = model.per_layer_tok_embd &&
-        model.per_layer_tok_embd->type == GGML_TYPE_BF16 &&
+        (model.per_layer_tok_embd->type == GGML_TYPE_BF16 ||
+         model.per_layer_tok_embd->type == GGML_TYPE_IQ4_NL) &&
         (!model.per_layer_tok_embd->buffer || ggml_backend_buffer_is_host(model.per_layer_tok_embd->buffer));
     if (host_gather) {
         ple_inp->emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim * n_heads, n_tokens);

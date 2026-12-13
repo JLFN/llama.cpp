@@ -26,8 +26,11 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <cfloat>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -39,7 +42,13 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
+
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
     switch (arch) {
@@ -1471,7 +1480,15 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
 
 struct llama_model::impl {
     impl() = default;
-    ~impl() = default;
+    ~impl() {
+        ple_warm_stop.store(true, std::memory_order_relaxed);
+        if (ple_warm_thread.joinable()) {
+            ple_warm_thread.join();
+        }
+    }
+
+    std::atomic<bool> ple_warm_stop{false};
+    std::thread       ple_warm_thread;
 
     uint64_t n_elements = 0;
 
@@ -2192,6 +2209,65 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+
+#ifdef __linux__
+    {
+        const char * ple_warm_env = std::getenv("Q4_PLE_WARM");
+        if (!ml.no_alloc && ple_warm_env != nullptr && ple_warm_env[0] != '\0' && ple_warm_env[0] != '0' &&
+                per_layer_tok_embd != nullptr && per_layer_tok_embd->data != nullptr &&
+                per_layer_tok_embd->buffer != nullptr && ggml_backend_buffer_is_host(per_layer_tok_embd->buffer)) {
+            const size_t total_bytes = ggml_nbytes(per_layer_tok_embd);
+            const size_t page_size   = (size_t) sysconf(_SC_PAGESIZE);
+            const uintptr_t raw_beg  = (uintptr_t) per_layer_tok_embd->data;
+            const uintptr_t raw_end  = raw_beg + total_bytes;
+            const uintptr_t aligned_beg = raw_beg & ~(uintptr_t) (page_size - 1);
+            const uintptr_t aligned_end = (raw_end + page_size - 1) & ~(uintptr_t) (page_size - 1);
+            const size_t span_bytes = (size_t) (aligned_end - aligned_beg);
+            const double total_gib  = (double) total_bytes / (1024.0 * 1024.0 * 1024.0);
+            const char * tname      = per_layer_tok_embd->name;
+
+            LLAMA_LOG("Q4_PLE_WARM: starting background POSIX_MADV_WILLNEED for '%s' (%.2f GiB)\n", tname, total_gib);
+
+            pimpl->ple_warm_stop.store(false, std::memory_order_relaxed);
+            std::atomic<bool> & stop_flag = pimpl->ple_warm_stop;
+            pimpl->ple_warm_thread = std::thread([aligned_beg, span_bytes, total_gib, &stop_flag]() {
+                constexpr size_t chunk_bytes = 64ULL * 1024 * 1024;
+                constexpr size_t log_step    = 8ULL * 1024 * 1024 * 1024;
+                const auto t0 = std::chrono::steady_clock::now();
+                size_t done = 0;
+                size_t next_log = log_step;
+                bool warned = false;
+
+                while (done < span_bytes) {
+                    if (stop_flag.load(std::memory_order_relaxed)) {
+                        const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                        const double done_gib  = (double) done / (1024.0 * 1024.0 * 1024.0);
+                        LLAMA_LOG("Q4_PLE_WARM: stopped early at %.2f / %.2f GiB after %.2f s\n", done_gib, total_gib, elapsed_s);
+                        return;
+                    }
+                    const size_t cur_chunk = std::min(chunk_bytes, span_bytes - done);
+                    if (posix_madvise((void *) (aligned_beg + done), cur_chunk, POSIX_MADV_WILLNEED) != 0 && !warned) {
+                        LLAMA_LOG_WARN("Q4_PLE_WARM: posix_madvise(POSIX_MADV_WILLNEED) failed at offset %zu: %s\n", done, strerror(errno));
+                        warned = true;
+                    }
+                    done += cur_chunk;
+                    if (done >= next_log && done < span_bytes) {
+                        const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                        const double done_gib  = (double) done / (1024.0 * 1024.0 * 1024.0);
+                        const double pct       = 100.0 * (double) done / (double) span_bytes;
+                        const double rate      = elapsed_s > 0.0 ? done_gib / elapsed_s : 0.0;
+                        LLAMA_LOG("Q4_PLE_WARM: progress %.2f / %.2f GiB (%.0f%%) in %.2f s (%.2f GiB/s)\n",
+                                done_gib, total_gib, pct, elapsed_s, rate);
+                        next_log += log_step;
+                    }
+                }
+                const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                const double rate      = elapsed_s > 0.0 ? total_gib / elapsed_s : 0.0;
+                LLAMA_LOG("Q4_PLE_WARM: done %.2f GiB in %.2f s (%.2f GiB/s)\n", total_gib, elapsed_s, rate);
+            });
+        }
+    }
+#endif
 
     return true;
 }

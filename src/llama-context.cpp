@@ -812,11 +812,26 @@ void llama_context::sched_new(const sched_params & params) {
 
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+    clear_gf_res_cache();
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
     sched_params_cur = params;
+}
+
+void llama_context::clear_gf_res_cache() {
+    if (sched) {
+        ggml_backend_sched_reset(sched.get());
+    }
+    for (size_t i = 0; i < GF_RES_CACHE_SIZE; ++i) {
+        gf_res_plans[i].reset();
+        if (gf_res_prev[i]) {
+            gf_res_prev[i]->reset();
+        }
+        gf_res_lru[i] = 0;
+    }
+    gf_res_prev_active = nullptr;
 }
 
 void llama_context::sched_reserve() {
@@ -843,9 +858,11 @@ void llama_context::sched_reserve() {
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
-    for (auto & res : gf_res_prev) {
-        res->set_max_nodes(max_nodes);
-        res->reset();
+    for (size_t i = 0; i < GF_RES_CACHE_SIZE; ++i) {
+        gf_res_plans[i].reset();
+        gf_res_prev[i]->set_max_nodes(max_nodes);
+        gf_res_prev[i]->reset();
+        gf_res_lru[i] = 0;
     }
 
     sched_new({
@@ -1091,10 +1108,7 @@ bool llama_context::memory_update(bool optimize) {
 
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
-        for (auto & res : gf_res_prev) {
-            res->reset();
-        }
-        gf_res_prev_active = nullptr;
+        clear_gf_res_cache();
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -1879,22 +1893,77 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    auto * res = get_gf_res_prev();
+    size_t slot_idx = SIZE_MAX;
+    bool   hit_active = false;
+    bool   hit_plan   = false;
+
+    if (!graph_reuse_disable) {
+        // Prefer the currently active slot first, then any cached slot with a valid single-split plan,
+        // then any cached slot whose graph structure matches (skips model.build_graph even if multi-split).
+        size_t build_only_idx = SIZE_MAX;
+        for (size_t i = 0; i < GF_RES_CACHE_SIZE; ++i) {
+            auto * cand = gf_res_prev[i].get();
+            if (!cand || !cand->get_gf()) {
+                continue;
+            }
+            const auto gparams = graph_params(cand, ubatch, mctx, gtype);
+            if (!cand->can_reuse(gparams)) {
+                continue;
+            }
+            if (cand == gf_res_prev_active) {
+                slot_idx   = i;
+                hit_active = true;
+                break;
+            }
+            if (ggml_backend_sched_plan_is_valid(sched.get(), gf_res_plans[i].get())) {
+                slot_idx = i;
+                hit_plan = true;
+                break;
+            }
+            if (build_only_idx == SIZE_MAX) {
+                build_only_idx = i;
+            }
+        }
+        if (slot_idx == SIZE_MAX && build_only_idx != SIZE_MAX) {
+            slot_idx = build_only_idx;
+        }
+    }
+
+    if (slot_idx == SIZE_MAX) {
+        // Evict empty or least-recently-used slot (preferring slots that are not active)
+        uint64_t best_lru = UINT64_MAX;
+        for (size_t i = 0; i < GF_RES_CACHE_SIZE; ++i) {
+            if (!gf_res_prev[i]->get_gf()) {
+                slot_idx = i;
+                break;
+            }
+            if (gf_res_lru[i] < best_lru) {
+                best_lru = gf_res_lru[i];
+                slot_idx = i;
+            }
+        }
+        if (slot_idx == SIZE_MAX) {
+            slot_idx = 0;
+        }
+    }
+
+    auto * res = gf_res_prev[slot_idx].get();
     auto * gf  = res->get_gf();
+    gf_res_lru[slot_idx] = ++gf_res_lru_clock;
 
-    // the new graph parameters
-    // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
-
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
-        //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
-
+    if (hit_active || hit_plan) {
         n_reused++;
+        if (hit_plan) {
+            gf_res_prev_active = nullptr;
+        }
     } else {
         gf_res_prev_active = nullptr;
+        ggml_backend_sched_reset(sched.get());
+        gf_res_plans[slot_idx].reset();
+
+        const auto gparams = graph_params(res, ubatch, mctx, gtype);
         res->reset();
 
-        ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
         //const auto t_start_us = ggml_time_us();
@@ -1907,7 +1976,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
-
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
             ret = GGML_STATUS_FAILED;
@@ -1920,20 +1988,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        gf_res_plans[slot_idx].reset(ggml_backend_sched_plan_capture(sched.get()));
         gf_res_prev_active = res;
     }
 
     // set the input data for the input tensors
     {
-        //const auto t_start_us = ggml_time_us();
-
-        // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
-
-        //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    const bool use_plan = ggml_backend_sched_plan_is_valid(sched.get(), gf_res_plans[slot_idx].get());
+    const auto status = use_plan
+        ? graph_compute_plan(gf_res_plans[slot_idx].get(), ubatch.n_tokens > 1)
+        : graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -3030,7 +3097,8 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
 }
 
 llm_graph_result * llama_context::get_gf_res_prev() {
-    return gf_res_prev[n_outputs > 0].get();
+    const size_t idx = n_outputs > 0 ? 1 : 0;
+    return gf_res_prev[idx].get();
 }
 
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
@@ -3103,10 +3171,7 @@ ggml_cgraph * llama_context::graph_reserve(
     ggml_backend_sched_reset(sched.get());
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
-    for (auto & res : gf_res_prev) {
-        res->reset();
-    }
-    gf_res_prev_active = nullptr;
+    clear_gf_res_cache();
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -3245,6 +3310,41 @@ ggml_status llama_context::graph_compute(
     }
 
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
+
+    return status;
+}
+
+ggml_status llama_context::graph_compute_plan(
+            ggml_backend_sched_plan_t plan,
+            bool batched) {
+    int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
+    ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
+
+    decltype(ggml_threadpool_pause) * pause_fn = nullptr;
+
+    if (backend_cpu != nullptr) {
+        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
+        auto * set_threadpool_fn = (decltype(ggml_backend_cpu_set_threadpool) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
+        if (set_threadpool_fn) {
+            set_threadpool_fn(backend_cpu, tp);
+        }
+        pause_fn = (decltype(ggml_threadpool_pause) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_pause");
+    }
+
+    for (const auto & set_n_threads_fn : set_n_threads_fns) {
+        set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
+    }
+
+    copy_experts.reset();
+
+    auto status = ggml_backend_sched_plan_compute_async(sched.get(), plan);
+    if (status != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: ggml_backend_sched_plan_compute_async failed with error %d\n", __func__, status);
+    }
+
+    if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(sched.get()) > 1) {
+        pause_fn(tp);
+    }
 
     return status;
 }

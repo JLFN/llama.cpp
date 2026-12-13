@@ -597,8 +597,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: memory freed, %d captured CUDA graphs must be captured again\n", device, n_captured);
         }
         ctx.cuda_graphs.clear();
-        ctx.last_cgraph_uid = 0;
-        ctx.last_cgraph_key = 0;
+        ctx.cgraph_key_cache.clear();
 #endif // USE_CUDA_GRAPH
     }
 
@@ -921,8 +920,8 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(uint64_t graph_key, int6
         next_graph_eviction_time = time_now + 10'000'000;
         for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
             if (it->first != graph_key && time_now - it->second->last_used_time >= idle_evict_us) {
-                if (it->first == last_cgraph_key) {
-                    last_cgraph_uid = 0;
+                for (auto ck = cgraph_key_cache.begin(); ck != cgraph_key_cache.end(); ) {
+                    ck = (ck->second == it->first) ? cgraph_key_cache.erase(ck) : std::next(ck);
                 }
                 it = cuda_graphs.erase(it);
             } else {
@@ -941,8 +940,8 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(uint64_t graph_key, int6
                     oldest = cand;
                 }
             }
-            if (oldest->first == last_cgraph_key) {
-                last_cgraph_uid = 0;
+            for (auto ck = cgraph_key_cache.begin(); ck != cgraph_key_cache.end(); ) {
+                ck = (ck->second == oldest->first) ? cgraph_key_cache.erase(ck) : std::next(ck);
             }
             cuda_graphs.erase(oldest);
         }
@@ -2531,8 +2530,11 @@ static inline uint64_t ggml_cuda_graph_hash_mix(uint64_t h, uint64_t x) {
 
 // Hash arena identity and tensor topology/shapes (not data pointers, since graph_optimize runs pre-alloc)
 static uint64_t ggml_cuda_graph_get_key(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
-    if (cgraph->uid != 0 && cgraph->uid == cuda_ctx->last_cgraph_uid) {
-        return cuda_ctx->last_cgraph_key;
+    if (cgraph->uid != 0) {
+        auto it = cuda_ctx->cgraph_key_cache.find(cgraph->uid);
+        if (it != cuda_ctx->cgraph_key_cache.end()) {
+            return it->second;
+        }
     }
 
     uint64_t h = 0xcbf29ce484222325ULL;
@@ -2558,8 +2560,10 @@ static uint64_t ggml_cuda_graph_get_key(ggml_backend_cuda_context * cuda_ctx, gg
     }
 
     if (cgraph->uid != 0) {
-        cuda_ctx->last_cgraph_uid = cgraph->uid;
-        cuda_ctx->last_cgraph_key = h;
+        if (cuda_ctx->cgraph_key_cache.size() >= 64) {
+            cuda_ctx->cgraph_key_cache.clear();
+        }
+        cuda_ctx->cgraph_key_cache[cgraph->uid] = h;
     }
     return h;
 }

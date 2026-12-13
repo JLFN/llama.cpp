@@ -3170,8 +3170,8 @@ struct llama_model_qwen4exp : public llama_model_base {
     struct ple_row_cache {
         static constexpr uint32_t SIZE = 131072;
         mutable std::mutex mtx;
-        std::vector<int32_t>  keys;
-        std::vector<uint16_t> vals;
+        std::vector<int32_t> keys;
+        std::vector<float>   vals;
     };
     mutable ple_row_cache ple_cache;
 
