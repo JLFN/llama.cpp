@@ -275,10 +275,15 @@ static __global__ void flash_attn_ext_vec(
 #endif // V_DOT2_F32_F16_AVAILABLE
     }
 
-    const int list_idx = (sequence % ne33) * gridDim.x + blockIdx.x;
-    const int32_t * sparse_idx = use_sparse ? KV_max + int64_t(list_idx)*ne11 : nullptr;
-    const int k_VKQ_max = use_sparse ? KV_max[int64_t(ne33)*gridDim.x*ne11 + list_idx]
-                        : (KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11);
+    const int32_t * sparse_idx = nullptr;
+    int k_VKQ_max = ne11;
+    if constexpr (use_sparse) {
+        const int list_idx = (sequence % ne33) * gridDim.x + blockIdx.x;
+        sparse_idx = KV_max + int64_t(list_idx)*ne11;
+        k_VKQ_max = KV_max[int64_t(ne33)*gridDim.x*ne11 + list_idx];
+    } else if (KV_max) {
+        k_VKQ_max = KV_max[sequence*gridDim.x + blockIdx.x];
+    }
     const int32_t * rows = use_kv_rows ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
     if constexpr (!use_kv_rows && !use_sparse) {
         K += blockIdx.y*nthreads * s11;
@@ -305,18 +310,44 @@ static __global__ void flash_attn_ext_vec(
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
-            const int k_pos = k_VKQ_0 + i_KQ;
-            const int kv_idx = use_sparse ? (k_pos < k_VKQ_max ? sparse_idx[k_pos] : -1) : 0;
-            const bool valid_k = !use_sparse || kv_idx >= 0;
-            const char * K_row = use_kv_rows ? K + int64_t(max(rows[k_pos], 0))*s11
-                               : use_sparse  ? (valid_k ? K + int64_t(kv_idx)*s11 : K)
-                                             : K + i_KQ*s11;
+            if constexpr (use_sparse) {
+                const int k_pos = k_VKQ_0 + i_KQ;
+                const int kv_idx = k_pos < k_VKQ_max ? sparse_idx[k_pos] : -1;
+                const bool valid_k = kv_idx >= 0;
+                const char * K_row = valid_k ? K + int64_t(kv_idx)*s11 : K;
 
 #pragma unroll
-            for (int j = 0; j < ncols; ++j) {
-                float sum;
-                if (valid_k) {
-                    sum = vec_dot_KQ(K_row, Q_reg[j], Q_i32[j], Q_ds[j]);
+                for (int j = 0; j < ncols; ++j) {
+                    float sum;
+                    if (valid_k) {
+                        sum = vec_dot_KQ(K_row, Q_reg[j], Q_i32[j], Q_ds[j]);
+                        sum = warp_reduce_sum<nthreads_KQ>(sum);
+
+                        if (use_logit_softcap) {
+                            sum = logit_softcap*tanhf(sum);
+                        }
+
+                        if constexpr (!bias_indexed) {
+                            if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
+                                sum += slope*__half2float(maskh[j*s31 + kv_idx]);
+                            }
+
+                            KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
+                        }
+                    } else {
+                        sum = -INFINITY;
+                    }
+
+                    if ((nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ) == uint32_t(i_KQ_0)) {
+                        KQ_reg[j] = sum;
+                    }
+                }
+            } else {
+                const char * K_row = use_kv_rows ? K + int64_t(max(rows[k_VKQ_0 + i_KQ], 0))*s11 : K + i_KQ*s11;
+
+#pragma unroll
+                for (int j = 0; j < ncols; ++j) {
+                    float sum = vec_dot_KQ(K_row, Q_reg[j], Q_i32[j], Q_ds[j]);
                     sum = warp_reduce_sum<nthreads_KQ>(sum);
 
                     if (use_logit_softcap) {
@@ -325,19 +356,15 @@ static __global__ void flash_attn_ext_vec(
 
                     if constexpr (!bias_indexed) {
                         if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
-                            const int mask_k = use_sparse ? kv_idx : i_KQ;
-                            const int mask_stride = use_sparse ? s31 : ne11;
-                            sum += slope*__half2float(maskh[j*mask_stride + mask_k]);
+                            sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
                         }
 
                         KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
                     }
-                } else {
-                    sum = -INFINITY;
-                }
 
-                if ((nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ) == uint32_t(i_KQ_0)) {
-                    KQ_reg[j] = sum;
+                    if ((nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ) == uint32_t(i_KQ_0)) {
+                        KQ_reg[j] = sum;
+                    }
                 }
             }
         }
@@ -380,68 +407,122 @@ static __global__ void flash_attn_ext_vec(
 
 #pragma unroll
         for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter) {
-            const int k = threadIdx.y*WARP_SIZE + k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
-            const int k_pos_v = k_VKQ_0 + k;
-            const int kv_idx_v = use_sparse ? (k_pos_v < k_VKQ_max ? sparse_idx[k_pos_v] : -1) : 0;
-            const bool valid_v = !use_sparse || kv_idx_v >= 0;
-            const char * V_row = V + (use_kv_rows ? int64_t(max(rows[k_pos_v], 0))*s21
-                                   : use_sparse  ? (valid_v ? int64_t(kv_idx_v)*s21 : 0)
-                                                 : k*s21);
+            if constexpr (use_sparse) {
+                const int k = threadIdx.y*WARP_SIZE + k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
+                const int k_pos_v = k_VKQ_0 + k;
+                const int kv_idx_v = k_pos_v < k_VKQ_max ? sparse_idx[k_pos_v] : -1;
+                const bool valid_v = kv_idx_v >= 0;
+                const char * V_row = valid_v ? V + int64_t(kv_idx_v)*s21 : V;
 
 #ifdef V_DOT2_F32_F16_AVAILABLE
-            half2 KQ_k[ncols];
+                half2 KQ_k[ncols];
 #pragma unroll
-            for (int j = 0; j < ncols; ++j) {
-                KQ_k[j] = __half2half2(KQ[j*nthreads + k]);
-            }
-            if (valid_v) {
+                for (int j = 0; j < ncols; ++j) {
+                    KQ_k[j] = __half2half2(KQ[j*nthreads + k]);
+                }
+                if (valid_v) {
 #pragma unroll
-            for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
-                half2 tmp[V_rows_per_thread/2];
-                if constexpr (type_V == GGML_TYPE_BF16) {
-                    float2 tmp_f[V_rows_per_thread/2];
-                    dequantize_V(V_row, tmp_f,
+                    for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
+                        half2 tmp[V_rows_per_thread/2];
+                        if constexpr (type_V == GGML_TYPE_BF16) {
+                            float2 tmp_f[V_rows_per_thread/2];
+                            dequantize_V(V_row, tmp_f,
+                                2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
+#pragma unroll
+                            for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
+                                tmp[i_VKQ_1] = __float22half2_rn(tmp_f[i_VKQ_1]);
+                            }
+                        } else {
+                            dequantize_V(V_row, tmp,
+                                2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
+                        }
+#pragma unroll
+                        for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
+#pragma unroll
+                            for (int j = 0; j < ncols; ++j) {
+                                VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1] += tmp[i_VKQ_1]*KQ_k[j];
+                            }
+                        }
+                    }
+                }
+#else
+                float KQ_k[ncols];
+#pragma unroll
+                for (int j = 0; j < ncols; ++j) {
+                    KQ_k[j] = KQ[j*nthreads + k];
+                }
+                if (valid_v) {
+#pragma unroll
+                    for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
+                        float2 tmp[V_rows_per_thread/2];
+                        dequantize_V(V_row, tmp,
+                            2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
+#pragma unroll
+                        for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
+#pragma unroll
+                            for (int j = 0; j < ncols; ++j) {
+                                VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1].x += tmp[i_VKQ_1].x*KQ_k[j];
+                                VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1].y += tmp[i_VKQ_1].y*KQ_k[j];
+                            }
+                        }
+                    }
+                }
+#endif // V_DOT2_F32_F16_AVAILABLE
+            } else {
+                const int k = threadIdx.y*WARP_SIZE + k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
+                const char * V_row = V + (use_kv_rows ? int64_t(max(rows[k_VKQ_0 + k], 0))*s21 : k*s21);
+
+#ifdef V_DOT2_F32_F16_AVAILABLE
+                half2 KQ_k[ncols];
+#pragma unroll
+                for (int j = 0; j < ncols; ++j) {
+                    KQ_k[j] = __half2half2(KQ[j*nthreads + k]);
+                }
+#pragma unroll
+                for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
+                    half2 tmp[V_rows_per_thread/2];
+                    if constexpr (type_V == GGML_TYPE_BF16) {
+                        float2 tmp_f[V_rows_per_thread/2];
+                        dequantize_V(V_row, tmp_f,
+                            2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
+#pragma unroll
+                        for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
+                            tmp[i_VKQ_1] = __float22half2_rn(tmp_f[i_VKQ_1]);
+                        }
+                    } else {
+                        dequantize_V(V_row, tmp,
+                            2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
+                    }
+#pragma unroll
+                    for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
+#pragma unroll
+                        for (int j = 0; j < ncols; ++j) {
+                            VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1] += tmp[i_VKQ_1]*KQ_k[j];
+                        }
+                    }
+                }
+#else
+                float KQ_k[ncols];
+#pragma unroll
+                for (int j = 0; j < ncols; ++j) {
+                    KQ_k[j] = KQ[j*nthreads + k];
+                }
+#pragma unroll
+                for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
+                    float2 tmp[V_rows_per_thread/2];
+                    dequantize_V(V_row, tmp,
                         2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
 #pragma unroll
                     for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
-                        tmp[i_VKQ_1] = __float22half2_rn(tmp_f[i_VKQ_1]);
-                    }
-                } else {
-                    dequantize_V(V_row, tmp,
-                        2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
-                }
 #pragma unroll
-                for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
-#pragma unroll
-                    for (int j = 0; j < ncols; ++j) {
-                        VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1] += tmp[i_VKQ_1]*KQ_k[j];
+                        for (int j = 0; j < ncols; ++j) {
+                            VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1].x += tmp[i_VKQ_1].x*KQ_k[j];
+                            VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1].y += tmp[i_VKQ_1].y*KQ_k[j];
+                        }
                     }
                 }
-            }
-            }
-#else
-            float KQ_k[ncols];
-#pragma unroll
-            for (int j = 0; j < ncols; ++j) {
-                KQ_k[j] = KQ[j*nthreads + k];
-            }
-            if (valid_v) {
-#pragma unroll
-            for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
-                float2 tmp[V_rows_per_thread/2];
-                dequantize_V(V_row, tmp,
-                    2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
-#pragma unroll
-                for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
-#pragma unroll
-                    for (int j = 0; j < ncols; ++j) {
-                        VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1].x += tmp[i_VKQ_1].x*KQ_k[j];
-                        VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1].y += tmp[i_VKQ_1].y*KQ_k[j];
-                    }
-                }
-            }
-            }
 #endif // V_DOT2_F32_F16_AVAILABLE
+            }
         }
 
         ggml_cuda_syncwarp(); // Needed for KQ synchronization.
