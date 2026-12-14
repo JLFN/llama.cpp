@@ -16,6 +16,9 @@ static void qwen4exp_ple_row_f32(ggml_type type, const void * src, float * dst, 
         case GGML_TYPE_IQ4_NL:
             dequantize_row_iq4_nl((const block_iq4_nl *) src, dst, n);
             break;
+        case GGML_TYPE_Q8_0:
+            dequantize_row_q8_0((const block_q8_0 *) src, dst, n);
+            break;
         default:
             throw std::runtime_error(format("qwen4exp: unsupported PLE row type %s", ggml_type_name(type)));
     }
@@ -1810,7 +1813,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
 
     const bool host_gather = model.per_layer_tok_embd &&
         (model.per_layer_tok_embd->type == GGML_TYPE_BF16 ||
-         model.per_layer_tok_embd->type == GGML_TYPE_IQ4_NL) &&
+         model.per_layer_tok_embd->type == GGML_TYPE_IQ4_NL ||
+         model.per_layer_tok_embd->type == GGML_TYPE_Q8_0) &&
         (!model.per_layer_tok_embd->buffer || ggml_backend_buffer_is_host(model.per_layer_tok_embd->buffer));
     if (host_gather) {
         ple_inp->emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim * n_heads, n_tokens);
