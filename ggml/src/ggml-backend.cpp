@@ -2885,9 +2885,24 @@ ggml_backend_sched_plan_t ggml_backend_sched_plan_capture(ggml_backend_sched_t s
         }
     }
 
+    // Backend graph optimize may attach scratch tensor headers from sched->ctx through node->extra.
+    // Clone those headers too so cached plans keep valid references after sched_reset.
+    int total_scratch_to_clone = 0;
+    for (int s = 0; s < sched->n_splits; ++s) {
+        const struct ggml_backend_sched_split * split = &sched->splits[s];
+        for (int i = 0; i < split->graph.n_nodes; ++i) {
+            const struct ggml_tensor * node = split->graph.nodes[i];
+            if (node->extra != nullptr && ggml_backend_sched_in_ctx(sched, (const struct ggml_tensor *) node->extra)) {
+                total_scratch_to_clone++;
+            }
+        }
+    }
+
     // Clone input_copy headers so nothing in plan->splits[*].graph references sched->ctx after sched_reset.
     std::unordered_map<const struct ggml_tensor *, struct ggml_tensor *> copy_remap;
     copy_remap.reserve((size_t) total_copies_to_clone * 2 + 1);
+    std::unordered_map<const struct ggml_tensor *, struct ggml_tensor *> scratch_remap;
+    scratch_remap.reserve((size_t) total_scratch_to_clone * 2 + 1);
 
     struct ggml_backend_sched_plan * plan = (struct ggml_backend_sched_plan *) calloc(1, sizeof(struct ggml_backend_sched_plan));
     plan->buffer_gen  = ggml_gallocr_get_buffer_gen(sched->galloc);
@@ -2895,9 +2910,9 @@ ggml_backend_sched_plan_t ggml_backend_sched_plan_capture(ggml_backend_sched_t s
     plan->n_splits    = sched->n_splits;
     plan->splits      = (struct ggml_backend_sched_plan_split *) calloc((size_t) sched->n_splits, sizeof(struct ggml_backend_sched_plan_split));
 
-    if (total_copies_to_clone > 0) {
+    if (total_copies_to_clone + total_scratch_to_clone > 0) {
         struct ggml_init_params params = {
-            /*.mem_size   =*/ (size_t) total_copies_to_clone * ggml_tensor_overhead() + 512,
+            /*.mem_size   =*/ (size_t) (total_copies_to_clone + total_scratch_to_clone) * ggml_tensor_overhead() + 512,
             /*.mem_buffer =*/ NULL,
             /*.no_alloc   =*/ true,
         };
@@ -3028,6 +3043,24 @@ ggml_backend_sched_plan_t ggml_backend_sched_plan_capture(ggml_backend_sched_t s
                 if (it != copy_remap.end()) {
                     node->src[j] = it->second;
                 }
+            }
+            if (node->extra != nullptr && ggml_backend_sched_in_ctx(sched, (const struct ggml_tensor *) node->extra)) {
+                const struct ggml_tensor * orig = (const struct ggml_tensor *) node->extra;
+                auto it = scratch_remap.find(orig);
+                struct ggml_tensor * cloned = NULL;
+                if (it != scratch_remap.end()) {
+                    cloned = it->second;
+                } else {
+                    cloned = ggml_dup_tensor_layout(plan->ctx, orig);
+                    ggml_set_name(cloned, orig->name);
+                    cloned->data   = orig->data;
+                    cloned->buffer = orig->buffer;
+                    cloned->flags  = orig->flags;
+                    memcpy(cloned->op_params, orig->op_params, sizeof(cloned->op_params));
+                    cloned->extra  = node;
+                    scratch_remap.emplace(orig, cloned);
+                }
+                node->extra = cloned;
             }
         }
         for (int i = 0; i < ps->graph.n_leafs; ++i) {
