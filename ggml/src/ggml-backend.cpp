@@ -2702,6 +2702,7 @@ struct ggml_backend_sched_plan_split {
     struct ggml_tensor ** inputs;
     struct ggml_tensor ** input_copies;
     ggml_backend_t      * input_backends;
+    bool                * input_is_host_weight;
 };
 
 struct ggml_backend_sched_plan {
@@ -2732,6 +2733,7 @@ void ggml_backend_sched_plan_free(ggml_backend_sched_plan_t plan) {
             free(ps->inputs);
             free(ps->input_copies);
             free(ps->input_backends);
+            free(ps->input_is_host_weight);
             free(ps->graph.nodes);
             free(ps->graph.leafs);
         }
@@ -2770,8 +2772,12 @@ enum ggml_status ggml_backend_sched_plan_compute_async(ggml_backend_sched_t sche
             }
         }
 
+        // Copy non-host-weight inputs first, then host weights so copy callbacks can read earlier split inputs.
         bool host_read_pending = false;
         for (int i = 0; i < ps->n_inputs; ++i) {
+            if (ps->input_is_host_weight[i]) {
+                continue;
+            }
             struct ggml_tensor * input     = ps->inputs[i];
             struct ggml_tensor * input_cpy = ps->input_copies[i];
             ggml_backend_t input_backend   = ps->input_backends[i];
@@ -2779,7 +2785,7 @@ enum ggml_status ggml_backend_sched_plan_compute_async(ggml_backend_sched_t sche
 
             if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][0] == NULL &&
                     ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
-                    ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {
+                    ggml_backend_buffer_is_host(input_buf) && ggml_nbytes(input) > 0) {
                 ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
                 host_read_pending = true;
             } else if (input->flags & GGML_TENSOR_FLAG_INPUT) {
@@ -2811,6 +2817,34 @@ enum ggml_status ggml_backend_sched_plan_compute_async(ggml_backend_sched_t sche
             ggml_backend_synchronize(split_backend);
         }
 
+        for (int i = 0; i < ps->n_inputs; ++i) {
+            if (!ps->input_is_host_weight[i]) {
+                continue;
+            }
+            struct ggml_tensor * input     = ps->inputs[i];
+            struct ggml_tensor * input_cpy = ps->input_copies[i];
+            ggml_backend_t input_backend   = ps->input_backends[i];
+
+            if (sched->events[split_backend_id][0] != NULL) {
+                ggml_backend_event_wait(split_backend, sched->events[split_backend_id][0]);
+            } else {
+                ggml_backend_synchronize(split_backend);
+            }
+            if (sched->callback_copy != NULL &&
+                    sched->callback_copy(split_backend, input, input_cpy, &ps->graph, sched->callback_copy_user_data)) {
+                continue;
+            }
+            if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
+                ggml_backend_synchronize(input_backend);
+                if (sched->events[split_backend_id][0] != NULL) {
+                    ggml_backend_event_synchronize(sched->events[split_backend_id][0]);
+                } else {
+                    ggml_backend_synchronize(split_backend);
+                }
+                ggml_backend_tensor_copy(input, input_cpy);
+            }
+        }
+
         enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &ps->graph);
         if (ec != GGML_STATUS_SUCCESS) {
             return ec;
@@ -2831,24 +2865,21 @@ ggml_backend_sched_plan_t ggml_backend_sched_plan_capture(ggml_backend_sched_t s
         return NULL;
     }
 
-    // Verify all active split inputs across all splits are non-host-weights with valid backends and allocated copies.
-    // Also count every orig_cpy header (including !hv_tensor_requires_copy) so all sched->ctx refs in node->src[] get remapped.
+    // Verify all active split inputs across all splits have valid backends and allocated copies.
+    // Also count every orig_cpy header (including !requires_copy) so all sched->ctx refs in node->src[] get remapped.
     int total_copies_to_clone = 0;
     for (int s = 0; s < sched->n_splits; ++s) {
         const struct ggml_backend_sched_split * split = &sched->splits[s];
-        const int backend_id = split->backend_id;
         for (int i = 0; i < split->n_inputs; ++i) {
             struct ggml_tensor * input = split->inputs[i].tensor;
+            struct ggml_tensor * copy  = ggml_backend_sched_split_input_copy(sched, split, i);
             const size_t id = hash_id(input);
-            if (sched->hv_tensor_requires_copy[id]) {
-                if (ggml_backend_sched_is_host_weight(input)) {
-                    return NULL;
-                }
-                if (tensor_id_copy(id, backend_id, 0) == NULL || sched->hv_tensor_backend_ids[id] < 0) {
+            if (ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[i])) {
+                if (copy == NULL || sched->hv_tensor_backend_ids[id] < 0) {
                     return NULL;
                 }
             }
-            if (tensor_id_copy(id, backend_id, 0) != NULL) {
+            if (copy != NULL) {
                 total_copies_to_clone++;
             }
         }
@@ -2880,29 +2911,28 @@ ggml_backend_sched_plan_t ggml_backend_sched_plan_capture(ggml_backend_sched_t s
     for (int s = 0; s < sched->n_splits; ++s) {
         const struct ggml_backend_sched_split * split = &sched->splits[s];
         struct ggml_backend_sched_plan_split * ps = &plan->splits[s];
-        const int backend_id = split->backend_id;
-        ps->backend_id = backend_id;
+        ps->backend_id = split->backend_id;
 
         int split_active = 0;
         for (int i = 0; i < split->n_inputs; ++i) {
-            const size_t id = hash_id(split->inputs[i].tensor);
-            if (sched->hv_tensor_requires_copy[id]) {
+            if (ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[i])) {
                 split_active++;
             }
         }
         ps->n_inputs = split_active;
 
         if (split_active > 0) {
-            ps->inputs         = (struct ggml_tensor **) malloc((size_t) split_active * sizeof(struct ggml_tensor *));
-            ps->input_copies   = (struct ggml_tensor **) malloc((size_t) split_active * sizeof(struct ggml_tensor *));
-            ps->input_backends = (ggml_backend_t *)      malloc((size_t) split_active * sizeof(ggml_backend_t));
+            ps->inputs               = (struct ggml_tensor **) malloc((size_t) split_active * sizeof(struct ggml_tensor *));
+            ps->input_copies         = (struct ggml_tensor **) malloc((size_t) split_active * sizeof(struct ggml_tensor *));
+            ps->input_backends       = (ggml_backend_t *)      malloc((size_t) split_active * sizeof(ggml_backend_t));
+            ps->input_is_host_weight = (bool *)                malloc((size_t) split_active * sizeof(bool));
         }
 
         int k = 0;
         for (int i = 0; i < split->n_inputs; ++i) {
             struct ggml_tensor * input = split->inputs[i].tensor;
             const size_t id = hash_id(input);
-            struct ggml_tensor * orig_cpy = tensor_id_copy(id, backend_id, 0);
+            struct ggml_tensor * orig_cpy = ggml_backend_sched_split_input_copy(sched, split, i);
             struct ggml_tensor * cloned   = NULL;
             if (orig_cpy != NULL) {
                 auto it = copy_remap.find(orig_cpy);
@@ -2917,10 +2947,11 @@ ggml_backend_sched_plan_t ggml_backend_sched_plan_capture(ggml_backend_sched_t s
                     copy_remap.emplace(orig_cpy, cloned);
                 }
             }
-            if (sched->hv_tensor_requires_copy[id]) {
-                ps->inputs[k]         = input;
-                ps->input_copies[k]   = cloned;
-                ps->input_backends[k] = sched->backends[sched->hv_tensor_backend_ids[id]];
+            if (ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[i])) {
+                ps->inputs[k]               = input;
+                ps->input_copies[k]         = cloned;
+                ps->input_backends[k]       = sched->backends[sched->hv_tensor_backend_ids[id]];
+                ps->input_is_host_weight[k] = ggml_backend_sched_is_host_weight(input);
                 k++;
             }
         }

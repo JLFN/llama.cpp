@@ -1988,7 +1988,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        gf_res_plans[slot_idx].reset(ggml_backend_sched_plan_capture(sched.get()));
+        if (!graph_reuse_disable) {
+            gf_res_plans[slot_idx].reset(ggml_backend_sched_plan_capture(sched.get()));
+        }
         gf_res_prev_active = res;
     }
 
