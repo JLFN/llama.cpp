@@ -1695,7 +1695,7 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     {
         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
         for (size_t il = 0; il < embeddings_layer_inp.size() && !params.cparams.embeddings_layer_inp_dev; ++il) {
-            if (embeddings_layer_inp[il]) {
+            if (embeddings_layer_inp[il] != LLAMA_LAYER_INPUT_NONE) {
                 GGML_ASSERT(t_layer_inp[il] != nullptr && "layer input tensor is null");
                 ggml_set_output(t_layer_inp[il]);
             }
@@ -1934,7 +1934,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         }
 
         const float adapter_scale = lora.second;
-        const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
+        const float scale = lw->get_scale(lora.first->alpha, adapter_scale, lora.first->use_rslora);
 
         ggml_tensor * ab_cur = ggml_mul_mat(
                 ctx0, lw->b,
@@ -2016,8 +2016,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         }
 
         const float alpha = lora.first->alpha;
-        const float rank  = (float) lw->b->ne[0];
-        const float scale = alpha ? lora.second * alpha / rank : lora.second;
+        const float scale = lw->get_scale(alpha, lora.second, lora.first->use_rslora);
 
         ggml_tensor * ab_cur = ggml_mul_mat_id(
                 ctx0, lw->b,
@@ -2915,7 +2914,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
             }
 
             const float adapter_scale = lora.second;
-            const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
+            const float scale = lw->get_scale(lora.first->alpha, adapter_scale, lora.first->use_rslora);
 
             ggml_tensor * inpL_delta = ggml_scale(ctx0, ggml_mul_mat(
                         ctx0, lw->b, // non-transposed lora_b
@@ -4734,7 +4733,7 @@ void llm_graph_context::build_layer_inp_dev() const {
     // row layout: [layer_0 | layer_1 | ...] in ascending layer id order
     int64_t col = 0;
     for (size_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
-        if (!cparams.embeddings_layer_inp[il]) {
+        if (cparams.embeddings_layer_inp[il] == LLAMA_LAYER_INPUT_NONE) {
             continue;
         }
 

@@ -282,6 +282,39 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q8_0(
     return sum;
 }
 
+template <int D, int nthreads>
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_nvfp4(
+    const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
+
+    const block_nvfp4 * K_nvfp4 = (const block_nvfp4 *) K_c;
+    GGML_UNUSED(Q_v);
+
+    float sum = 0.0f;
+
+#pragma unroll
+    for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
+        const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
+
+        const int ib     = k_KQ / (QK_NVFP4 / int(sizeof(int)));
+        const int k_blk  = k_KQ % (QK_NVFP4 / int(sizeof(int)));
+        const int sub    = k_blk / (QK_NVFP4_SUB / int(sizeof(int)));
+        const int in_sub = k_blk % (QK_NVFP4_SUB / int(sizeof(int)));
+
+        const int byte_off = sub * (QK_NVFP4_SUB / 2) + (in_sub & 1) * int(sizeof(int));
+        int q_raw;
+        ggml_cuda_memcpy_1<sizeof(int)>(&q_raw, K_nvfp4[ib].qs + byte_off);
+        const int2 v2 = get_int_from_table_16(q_raw, kvalues_mxfp4);
+        const int  v  = in_sub >= 2 ? v2.y : v2.x;
+
+        const int sumi = ggml_cuda_dp4a(v, Q_q8[k_KQ_0/nthreads], 0);
+        const float2 Q_ds = ((const float2 *) Q_ds_v)[k_KQ_0/nthreads];
+
+        sum += ggml_cuda_ue4m3_to_fp32(K_nvfp4[ib].d[sub]) * Q_ds.x * sumi;
+    }
+
+    return sum;
+}
+
 template <typename Tds, int ni>
 static __device__ __forceinline__ void quantize_q8_1_to_shared(
     const float * GGML_CUDA_RESTRICT x, const float scale, int * GGML_CUDA_RESTRICT yq32, void * GGML_CUDA_RESTRICT yds) {
@@ -531,9 +564,48 @@ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
         return vec_dot_fattn_vec_KQ_bf16<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_F8_E4M3) {
         return vec_dot_fattn_vec_KQ_f8_e4m3<D, nthreads>;
+    } else if constexpr (type_K == GGML_TYPE_NVFP4) {
+        return vec_dot_fattn_vec_KQ_nvfp4<D, nthreads>;
     } else {
         static_assert(type_K == -1, "bad type");
         return nullptr;
+    }
+}
+
+template <typename T, int ne>
+static __device__ __forceinline__ void dequantize_V_nvfp4(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
+    static_assert(ne == 2 || ne == 4, "bad ne");
+    const block_nvfp4 * x = (const block_nvfp4 *) vx;
+
+    const int64_t ib       = i0 / QK_NVFP4;
+    const int     rem      = i0 % QK_NVFP4;
+    const int     sub      = rem / QK_NVFP4_SUB;
+    const int     in_sub   = rem % QK_NVFP4_SUB;
+    const int     byte_off = sub * (QK_NVFP4_SUB / 2) + (in_sub % (QK_NVFP4_SUB / 2));
+
+    int q_raw = 0;
+    ggml_cuda_memcpy_1<ne>(&q_raw, x[ib].qs + byte_off);
+    const int2 v2 = get_int_from_table_16(q_raw, kvalues_mxfp4);
+    const int  v  = in_sub >= QK_NVFP4_SUB / 2 ? v2.y : v2.x;
+    const int8_t * v8 = (const int8_t *) &v;
+    const float d = ggml_cuda_ue4m3_to_fp32(x[ib].d[sub]);
+
+    if constexpr (std::is_same_v<T, half>) {
+#ifdef FP16_AVAILABLE
+#pragma unroll
+        for (int l0 = 0; l0 < ne; l0 += 2) {
+            ((half2 *) dst)[l0/2] = __float22half2_rn(make_float2(d * v8[l0 + 0], d * v8[l0 + 1]));
+        }
+#else
+        NO_DEVICE_CODE;
+#endif // FP16_AVAILABLE
+    } else if constexpr (std::is_same_v<T, float>) {
+#pragma unroll
+        for (int l = 0; l < ne; ++l) {
+            ((float *) dst)[l] = d * v8[l];
+        }
+    } else {
+        static_assert(std::is_same_v<T, void>, "bad type");
     }
 }
 
@@ -555,6 +627,8 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
         return dequantize_V_bf16<float, ne>;
     } else if constexpr (type_V == GGML_TYPE_F8_E4M3) {
         return dequantize_V_f8_e4m3<T, ne>;
+    } else if constexpr (type_V == GGML_TYPE_NVFP4) {
+        return dequantize_V_nvfp4<T, ne>;
     } else {
         static_assert(type_V == -1, "bad type");
         return nullptr;

@@ -6,7 +6,9 @@
 
 // note: almost all graphs require at least sqrtf, so include cmath globally
 #include <cmath>
+#include <cstdint>
 #include <map>
+#include <mutex>
 
 class llama_memory_hybrid_idx_context;
 
@@ -3163,6 +3165,15 @@ struct llama_model_qwen4exp : public llama_model_base {
 
     // if false, the derived model does not use the LM head and builds its own output
     virtual bool has_lm_head() const { return true; }
+
+    // Direct-mapped host cache for hot lazy-loaded PLE rows during small decode batches
+    struct ple_row_cache {
+        static constexpr uint32_t SIZE = 131072;
+        mutable std::mutex mtx;
+        std::vector<int32_t> keys;
+        std::vector<float>   vals;
+    };
+    mutable ple_row_cache ple_cache;
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);

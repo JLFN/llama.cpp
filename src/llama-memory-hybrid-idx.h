@@ -109,6 +109,21 @@ public:
     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
+    // Persistent k-pool scratch buffers reused across llama_decode() calls so we do not
+    // allocate/fault multi-MiB vectors per decode step (at 1M ctx rep_gen is 4 MiB).
+    struct kpool_scratch {
+        std::vector<uint32_t>  is_new;
+        std::vector<uint32_t>  rep_gen;
+        uint32_t               generation = 0;
+
+        std::vector<uint32_t>  rep_mark;
+        uint32_t               rep_mark_gen = 0;
+
+        std::vector<int64_t>   rank;
+        std::vector<llama_pos> pool_end;
+    };
+    kpool_scratch & kpool_scratch_get() const { return kpool_scr; }
+
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
@@ -130,6 +145,7 @@ private:
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
 
     stale_pos_t mem_idx_stale = stale_pos_clean();
+    mutable kpool_scratch kpool_scr;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {

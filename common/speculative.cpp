@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "../src/llama-ext.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -14,6 +15,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -1083,6 +1085,24 @@ protected:
 
         const int32_t n_swa_dft = llama_model_n_swa(model_dft);
 
+        char feature_source[32];
+        const bool declared = llama_model_meta_val_str(model_dft, "dflash.target.feature_source",
+                feature_source, sizeof(feature_source)) >= 0;
+        auto source = LLAMA_LAYER_INPUT_DEFAULT;
+        if (declared) {
+            if (std::strcmp(feature_source, "attn_mix") == 0) {
+                source = LLAMA_LAYER_INPUT_ATTN_MIX;
+            } else if (std::strcmp(feature_source, "mean") != 0) {
+                throw std::runtime_error(std::string("unsupported dflash.target.feature_source: ") + feature_source);
+            }
+        } else if (llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2) {
+            source = llama_model_dflash2_default_layer_input(llama_get_model(ctx_tgt));
+        }
+        llama_set_dflash_layer_inputs(ctx_tgt, model_dft, source);
+        const char * fallback_name = source == LLAMA_LAYER_INPUT_ATTN_MIX ? "attn_mix" : "default";
+        LOG_INF("%s: DFlash target layer input = %s (%s)\n", __func__, declared ? feature_source : fallback_name,
+                declared ? "draft GGUF" : "checkpoint fallback");
+
         {
             const bool is_swa_bounded = n_swa_dft > 1 && llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
             if (is_swa_bounded) {
@@ -1090,7 +1110,6 @@ protected:
                 swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
             }
         }
-
         const int32_t n_draft_max = opt.n_draft_max;
         if (this->params.n_max > n_draft_max || this->params.n_min > n_draft_max) {
             LOG_WRN("%s: requested draft size (n_max=%d, n_min=%d) exceeds the trained block size %d -- clamping to %d\n",
@@ -1126,11 +1145,6 @@ protected:
                 }
                 backend_chains[seq_id] = chain;
             }
-        }
-
-        // turn on extraction of the target layers' input embeddings
-        for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-            llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }
 
         // the device buffer keeps layers in ascending id order, the fc input expects target_layer_ids order
@@ -1692,6 +1706,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+        // cumulative draft-path probability gate; 0 disables
+        const float p_cum_min = [] {
+            const char * e = std::getenv("Q4_DFLASH_P_CUM_MIN");
+            return e ? std::strtof(e, nullptr) : 0.30f;
+        }();
 
         batch.clear();
 
@@ -1759,6 +1778,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
 
+            float cum_p = 1.0f;
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
@@ -1775,7 +1795,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
                         sum += probs[k];
                     }
-                    if (1.0f / sum < params.p_min) {
+                    const float p_i = 1.0f / sum;
+                    if (p_i < params.p_min) {
+                        break;
+                    }
+                    cum_p *= p_i;
+                    if (p_cum_min > 0.0f && cum_p < p_cum_min) {
                         break;
                     }
                     for (int32_t k = 0; k < top_k; ++k) {

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import logging
 import argparse
 import os
+import re
 import sys
 import json
 from math import prod
@@ -279,6 +280,30 @@ def get_base_tensor_name(lora_tensor_name: str) -> str:
     return base_name
 
 
+def get_lora_module_name(lora_tensor_name: str) -> str:
+    name = lora_tensor_name.replace("base_model.model.", "")
+    for suffix in (".lora_A.weight", ".lora_B.weight", ".lora_embedding_A", ".lora_embedding_B"):
+        if name.endswith(suffix):
+            return name[:-len(suffix)]
+    return name
+
+
+def match_alpha_pattern(alpha_pattern: dict[str, float], module_name: str) -> float | None:
+    if not alpha_pattern:
+        return None
+    if module_name in alpha_pattern:
+        return float(alpha_pattern[module_name])
+    for pattern, value in alpha_pattern.items():
+        if module_name.endswith(pattern):
+            return float(value)
+        try:
+            if re.search(pattern, module_name):
+                return float(value)
+        except re.error:
+            continue
+    return None
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Convert a Hugging Face PEFT LoRA adapter to a GGUF file")
@@ -429,6 +454,9 @@ if __name__ == '__main__':
             def set_gguf_parameters(self):
                 logger.debug("GGUF KV: %s = %d", gguf.Keys.Adapter.LORA_ALPHA, self.lora_alpha)
                 self.gguf_writer.add_float32(gguf.Keys.Adapter.LORA_ALPHA, self.lora_alpha)
+                if lparams.get("use_rslora", False):
+                    logger.debug("GGUF KV: %s = true", gguf.Keys.Adapter.LORA_USE_RSLORA)
+                    self.gguf_writer.add_bool(gguf.Keys.Adapter.LORA_USE_RSLORA, True)
                 alora_invocation_tokens = lparams.get("alora_invocation_tokens")
                 invocation_string = lparams.get("invocation_string")
                 if invocation_string and not alora_invocation_tokens:
@@ -460,6 +488,11 @@ if __name__ == '__main__':
 
             def get_tensors(self) -> Iterator[tuple[str, Tensor]]:
                 tensor_map: dict[str, PartialLoraTensor] = {}
+                alpha_pattern = {str(k): float(v) for k, v in (lparams.get("alpha_pattern") or {}).items()}
+                default_alpha = float(lparams["lora_alpha"])
+                if default_alpha == 0.0 and any(float(v) != 0.0 for v in alpha_pattern.values()):
+                    raise ValueError("alpha_pattern requires a nonzero lora_alpha")
+                alpha_scale: dict[str, float] = {}
 
                 for name, tensor in lora_model.items():
                     if self.lazy:
@@ -486,6 +519,13 @@ if __name__ == '__main__':
                             logger.error("Please refer to https://github.com/ggml-org/llama.cpp/pull/9948")
                         sys.exit(1)
 
+                    module_name = get_lora_module_name(name)
+                    pattern_alpha = match_alpha_pattern(alpha_pattern, module_name)
+                    if pattern_alpha is None and "base_model.model." in name:
+                        pattern_alpha = match_alpha_pattern(alpha_pattern, "base_model.model." + module_name)
+                    if pattern_alpha is not None:
+                        alpha_scale[base_name] = pattern_alpha / default_alpha if default_alpha != 0.0 else 1.0
+
                     if base_name in tensor_map:
                         if is_lora_a:
                             tensor_map[base_name].A = tensor
@@ -500,7 +540,13 @@ if __name__ == '__main__':
                 for name, tensor in tensor_map.items():
                     assert tensor.A is not None
                     assert tensor.B is not None
-                    yield (name, cast(torch.Tensor, LoraTorchTensor(tensor.A, tensor.B)))
+                    lora_a = tensor.A
+                    lora_b = tensor.B
+                    scale = alpha_scale.get(name, 1.0)
+                    if scale != 1.0:
+                        lora_a = lora_a.to(torch.float32)
+                        lora_b = lora_b.to(torch.float32) * scale
+                    yield (name, cast(torch.Tensor, LoraTorchTensor(lora_a, lora_b)))
 
             def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
                 dest = list(super().modify_tensors(data_torch, name, bid))

@@ -895,6 +895,11 @@ class Qwen3_5MoeTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
 class DFlashModel(Qwen3Model):
     model_arch = gguf.MODEL_ARCH.DFLASH
 
+    def tensor_force_quant(self, name, new_name, bid, n_dims):
+        if new_name.endswith(("selector_predecessor.weight", "selector_successor.weight")):
+            return gguf.GGMLQuantizationType.BF16
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._target_is_inkling2 = False
@@ -932,7 +937,12 @@ class DFlashModel(Qwen3Model):
         if target_cls is not type(self):
             if target_arch == "NemotronHForCausalLM":
                 setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
-            target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+            _orig_cls = self.__class__
+            self.__class__ = target_cls  # ty: ignore[invalid-assignment]
+            try:
+                target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+            finally:
+                self.__class__ = _orig_cls
         else:
             super().set_vocab()
 

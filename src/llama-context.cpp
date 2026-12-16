@@ -217,7 +217,7 @@ llama_context::llama_context(
     cparams.no_perf                 = params.no_perf;
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
-    cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
+    cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, LLAMA_LAYER_INPUT_NONE);
     cparams.embeddings_layer_inp_dev = false;
     cparams.embeddings_nextn_dev     = false;
     cparams.ctx_state_src            = nullptr;
@@ -812,11 +812,26 @@ void llama_context::sched_new(const sched_params & params) {
 
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+    clear_gf_res_cache();
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
     sched_params_cur = params;
+}
+
+void llama_context::clear_gf_res_cache() {
+    if (sched) {
+        ggml_backend_sched_reset(sched.get());
+    }
+    for (size_t i = 0; i < GF_RES_CACHE_SIZE; ++i) {
+        gf_res_plans[i].reset();
+        if (gf_res_prev[i]) {
+            gf_res_prev[i]->reset();
+        }
+        gf_res_lru[i] = 0;
+    }
+    gf_res_prev_active = nullptr;
 }
 
 void llama_context::sched_reserve() {
@@ -843,9 +858,11 @@ void llama_context::sched_reserve() {
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
-    for (auto & res : gf_res_prev) {
-        res->set_max_nodes(max_nodes);
-        res->reset();
+    for (size_t i = 0; i < GF_RES_CACHE_SIZE; ++i) {
+        gf_res_plans[i].reset();
+        gf_res_prev[i]->set_max_nodes(max_nodes);
+        gf_res_prev[i]->reset();
+        gf_res_lru[i] = 0;
     }
 
     sched_new({
@@ -1091,10 +1108,7 @@ bool llama_context::memory_update(bool optimize) {
 
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
-        for (auto & res : gf_res_prev) {
-            res->reset();
-        }
-        gf_res_prev_active = nullptr;
+        clear_gf_res_cache();
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -1490,12 +1504,12 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
     }
 }
 
-void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
-    LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
+void llama_context::set_embeddings_layer_inp(uint32_t lid, llama_layer_input source) {
+    LLAMA_LOG_DEBUG("%s: lid = %u, source = %d\n", __func__, lid, source);
 
     GGML_ASSERT(lid <= model.hparams.n_layer());
 
-    cparams.embeddings_layer_inp[lid] = enable;
+    cparams.embeddings_layer_inp[lid] = source;
 
     // note: without this reserve, the draft acceptance drops to zero. not sure why - this is unexpected
     sched_need_reserve = true;
@@ -1562,8 +1576,8 @@ void llama_context::layer_inp_dev_alloc() {
     }
 
     int64_t n_layer_inp = 0;
-    for (bool enabled : cparams.embeddings_layer_inp) {
-        n_layer_inp += enabled ? 1 : 0;
+    for (const auto source : cparams.embeddings_layer_inp) {
+        n_layer_inp += source != LLAMA_LAYER_INPUT_NONE;
     }
     if (n_layer_inp == 0) {
         return;
@@ -1879,22 +1893,77 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    auto * res = get_gf_res_prev();
+    size_t slot_idx = SIZE_MAX;
+    bool   hit_active = false;
+    bool   hit_plan   = false;
+
+    if (!graph_reuse_disable) {
+        // Prefer the currently active slot first, then any cached slot with a valid single-split plan,
+        // then any cached slot whose graph structure matches (skips model.build_graph even if multi-split).
+        size_t build_only_idx = SIZE_MAX;
+        for (size_t i = 0; i < GF_RES_CACHE_SIZE; ++i) {
+            auto * cand = gf_res_prev[i].get();
+            if (!cand || !cand->get_gf()) {
+                continue;
+            }
+            const auto gparams = graph_params(cand, ubatch, mctx, gtype);
+            if (!cand->can_reuse(gparams)) {
+                continue;
+            }
+            if (cand == gf_res_prev_active) {
+                slot_idx   = i;
+                hit_active = true;
+                break;
+            }
+            if (ggml_backend_sched_plan_is_valid(sched.get(), gf_res_plans[i].get())) {
+                slot_idx = i;
+                hit_plan = true;
+                break;
+            }
+            if (build_only_idx == SIZE_MAX) {
+                build_only_idx = i;
+            }
+        }
+        if (slot_idx == SIZE_MAX && build_only_idx != SIZE_MAX) {
+            slot_idx = build_only_idx;
+        }
+    }
+
+    if (slot_idx == SIZE_MAX) {
+        // Evict empty or least-recently-used slot (preferring slots that are not active)
+        uint64_t best_lru = UINT64_MAX;
+        for (size_t i = 0; i < GF_RES_CACHE_SIZE; ++i) {
+            if (!gf_res_prev[i]->get_gf()) {
+                slot_idx = i;
+                break;
+            }
+            if (gf_res_lru[i] < best_lru) {
+                best_lru = gf_res_lru[i];
+                slot_idx = i;
+            }
+        }
+        if (slot_idx == SIZE_MAX) {
+            slot_idx = 0;
+        }
+    }
+
+    auto * res = gf_res_prev[slot_idx].get();
     auto * gf  = res->get_gf();
+    gf_res_lru[slot_idx] = ++gf_res_lru_clock;
 
-    // the new graph parameters
-    // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
-
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
-        //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
-
+    if (hit_active || hit_plan) {
         n_reused++;
+        if (hit_plan) {
+            gf_res_prev_active = nullptr;
+        }
     } else {
         gf_res_prev_active = nullptr;
+        ggml_backend_sched_reset(sched.get());
+        gf_res_plans[slot_idx].reset();
+
+        const auto gparams = graph_params(res, ubatch, mctx, gtype);
         res->reset();
 
-        ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
         //const auto t_start_us = ggml_time_us();
@@ -1907,7 +1976,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
-
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
             ret = GGML_STATUS_FAILED;
@@ -1920,20 +1988,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        if (!graph_reuse_disable) {
+            gf_res_plans[slot_idx].reset(ggml_backend_sched_plan_capture(sched.get()));
+        }
         gf_res_prev_active = res;
     }
 
     // set the input data for the input tensors
     {
-        //const auto t_start_us = ggml_time_us();
-
-        // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
-
-        //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    const bool use_plan = ggml_backend_sched_plan_is_valid(sched.get(), gf_res_plans[slot_idx].get());
+    const auto status = use_plan
+        ? graph_compute_plan(gf_res_plans[slot_idx].get(), ubatch.n_tokens > 1)
+        : graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -2746,8 +2815,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         embd_nextn.size = (size_t) n_embd_out * n_batch;
     }
 
-    for (bool enabled : cparams.embeddings_layer_inp) {
-        if (enabled && !cparams.embeddings_layer_inp_dev) {
+    for (const auto source : cparams.embeddings_layer_inp) {
+        if (source != LLAMA_LAYER_INPUT_NONE && !cparams.embeddings_layer_inp_dev) {
             embd_layer_inp_float_count += (size_t) n_embd * n_batch;
         }
     }
@@ -2819,7 +2888,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     offset += embd_nextn.size * sizeof(float);
 
     for (uint32_t il = 0; il < embd_layer_inp.size(); ++il) {
-        if (cparams.embeddings_layer_inp[il] && !cparams.embeddings_layer_inp_dev) {
+        if (cparams.embeddings_layer_inp[il] != LLAMA_LAYER_INPUT_NONE && !cparams.embeddings_layer_inp_dev) {
             embd_layer_inp[il] = buffer_view<float>{(float *) (base + offset), (size_t) n_embd * n_batch};
             offset += embd_layer_inp[il].size * sizeof(float);
         } else {
@@ -2879,7 +2948,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         return extracted;
     }
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
-        if (!cparams.embeddings_layer_inp[il]) {
+        if (cparams.embeddings_layer_inp[il] == LLAMA_LAYER_INPUT_NONE) {
             continue;
         }
         if (!embd_layer_inp[il].has_data()) {
@@ -3030,7 +3099,8 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
 }
 
 llm_graph_result * llama_context::get_gf_res_prev() {
-    return gf_res_prev[n_outputs > 0].get();
+    const size_t idx = n_outputs > 0 ? 1 : 0;
+    return gf_res_prev[idx].get();
 }
 
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
@@ -3103,10 +3173,7 @@ ggml_cgraph * llama_context::graph_reserve(
     ggml_backend_sched_reset(sched.get());
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
-    for (auto & res : gf_res_prev) {
-        res->reset();
-    }
-    gf_res_prev_active = nullptr;
+    clear_gf_res_cache();
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -3245,6 +3312,41 @@ ggml_status llama_context::graph_compute(
     }
 
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
+
+    return status;
+}
+
+ggml_status llama_context::graph_compute_plan(
+            ggml_backend_sched_plan_t plan,
+            bool batched) {
+    int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
+    ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
+
+    decltype(ggml_threadpool_pause) * pause_fn = nullptr;
+
+    if (backend_cpu != nullptr) {
+        auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
+        auto * set_threadpool_fn = (decltype(ggml_backend_cpu_set_threadpool) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
+        if (set_threadpool_fn) {
+            set_threadpool_fn(backend_cpu, tp);
+        }
+        pause_fn = (decltype(ggml_threadpool_pause) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_pause");
+    }
+
+    for (const auto & set_n_threads_fn : set_n_threads_fns) {
+        set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
+    }
+
+    copy_experts.reset();
+
+    auto status = ggml_backend_sched_plan_compute_async(sched.get(), plan);
+    if (status != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: ggml_backend_sched_plan_compute_async failed with error %d\n", __func__, status);
+    }
+
+    if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(sched.get()) > 1) {
+        pause_fn(tp);
+    }
 
     return status;
 }
@@ -4863,7 +4965,27 @@ bool llama_supports_embd_row(const llama_context * ctx) {
 }
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
-    ctx->set_embeddings_layer_inp(lid, value);
+    ctx->set_embeddings_layer_inp(lid, value ? LLAMA_LAYER_INPUT_DEFAULT : LLAMA_LAYER_INPUT_NONE);
+}
+
+void llama_set_dflash_layer_inputs(llama_context * ctx, const llama_model * draft, llama_layer_input source) {
+    const auto & target = ctx->get_model();
+    const bool is_qwen4 = target.arch == LLM_ARCH_QWEN4EXP;
+    if (source == LLAMA_LAYER_INPUT_ATTN_MIX && !is_qwen4) {
+        throw std::runtime_error("DFlash attn_mix capture requires a Qwen4Exp target");
+    }
+
+    const uint32_t n_layer = target.hparams.n_layer();
+    for (const int32_t lid : draft->target_layer_ids) {
+        // Qwen4 exposes block inputs only. Other targets can also expose the input to the head.
+        if (lid < 0 || (uint32_t) lid > n_layer || (is_qwen4 && (uint32_t) lid == n_layer)) {
+            throw std::runtime_error(format("unsupported DFlash target layer %d for %s (%u blocks)",
+                        lid, target.arch_name().c_str(), n_layer));
+        }
+    }
+    for (const int32_t lid : draft->target_layer_ids) {
+        ctx->set_embeddings_layer_inp((uint32_t) lid, source);
+    }
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {

@@ -452,6 +452,7 @@ class Keys:
     class Adapter:
         TYPE                    = "adapter.type"
         LORA_ALPHA              = "adapter.lora.alpha"
+        LORA_USE_RSLORA         = "adapter.lora.use_rslora"
         LORA_TASK_NAME          = "adapter.lora.task_name"
         LORA_PROMPT_PREFIX      = "adapter.lora.prompt_prefix"
         ALORA_INVOCATION_TOKENS = "adapter.alora.invocation_tokens"
@@ -7891,6 +7892,7 @@ class VisionProjectorType:
     INTERNVL = "internvl"
     QWEN2A = "qwen2a" # audio
     QWEN3A = "qwen3a" # audio
+    FISH_RT_A = "fish_rt_a" # audio: Fish Realtime1 thinker, causal Qwen3-Omni audio tower
     GLMA = "glma" # audio
     HIGGS_AUDIO = "higgs_audio" # audio
     VIBEVOICE_ASR = "vibevoice_asr" # audio
