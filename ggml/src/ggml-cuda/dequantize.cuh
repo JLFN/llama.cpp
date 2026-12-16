@@ -458,3 +458,16 @@ static __device__ __forceinline__ void dequantize_mxfp4(const void * vx, const i
         y[j+16] = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q4[j] >>  4]*0.5f);
     }
 }
+
+static __device__ __forceinline__ void dequantize_nvfp4(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_nvfp4 * x = (const block_nvfp4 *) vx;
+
+    const int   sub    = iqs / QK_NVFP4_SUB;
+    const int   in_sub = iqs % QK_NVFP4_SUB;
+    const int   j      = in_sub % (QK_NVFP4_SUB / 2);
+    const int   shift  = in_sub >= (QK_NVFP4_SUB / 2) ? 4 : 0;
+    const float d      = ggml_cuda_ue4m3_to_fp32(x[ib].d[sub]);
+
+    v.x = d * kvalues_mxfp4[(x[ib].qs[sub * (QK_NVFP4_SUB / 2) + j + 0] >> shift) & 0x0F];
+    v.y = d * kvalues_mxfp4[(x[ib].qs[sub * (QK_NVFP4_SUB / 2) + j + 1] >> shift) & 0x0F];
+}

@@ -690,7 +690,9 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
     const int nwarps   = nthreads / WARP_SIZE;
     bool use_sparse = false;
     fattn_kernel_t fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, false, false>;
-    if constexpr (!use_logit_softcap && D == 256 && type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0) {
+    if constexpr (!use_logit_softcap && D == 256 &&
+            ((type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0) ||
+             (type_K == GGML_TYPE_NVFP4 && type_V == GGML_TYPE_NVFP4))) {
         if (ggml_cuda_flash_attn_ext_vec_shall_use_sparse(dst, cols_per_block)) {
             fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, false, true>;
             use_sparse = true;
@@ -737,7 +739,9 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
         return;
     }
 
-    if constexpr ((D == 128 || D == 256) && type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0) {
+    if constexpr ((D == 128 || D == 256) &&
+            ((type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0) ||
+             (type_K == GGML_TYPE_NVFP4 && type_V == GGML_TYPE_NVFP4))) {
         if (logit_softcap == 0.0f && Q->ne[1] > 2) {
             if (Q->ne[1] <= 4) {
                 ggml_cuda_flash_attn_ext_vec_case_impl<D, 4, type_K, type_V, false>(ctx, dst);
@@ -771,6 +775,7 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
     extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_Q8_0); \
     extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_BF16); \
     extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_F8_E4M3); \
+    extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_NVFP4); \
 
 EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_F16)
 EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_Q4_0)
@@ -780,6 +785,7 @@ EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_Q5_1)
 EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_Q8_0)
 EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_BF16)
 EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_F8_E4M3)
+EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_NVFP4)
 
 EXTERN_DECL_FATTN_VEC_CASES(128, GGML_TYPE_F16)
 EXTERN_DECL_FATTN_VEC_CASES(128, GGML_TYPE_Q4_0)
@@ -789,6 +795,7 @@ EXTERN_DECL_FATTN_VEC_CASES(128, GGML_TYPE_Q5_1)
 EXTERN_DECL_FATTN_VEC_CASES(128, GGML_TYPE_Q8_0)
 EXTERN_DECL_FATTN_VEC_CASES(128, GGML_TYPE_BF16)
 EXTERN_DECL_FATTN_VEC_CASES(128, GGML_TYPE_F8_E4M3)
+EXTERN_DECL_FATTN_VEC_CASES(128, GGML_TYPE_NVFP4)
 
 EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_F16)
 EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_Q4_0)
@@ -798,3 +805,4 @@ EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_Q5_1)
 EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_Q8_0)
 EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_BF16)
 EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_F8_E4M3)
+EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_NVFP4)
