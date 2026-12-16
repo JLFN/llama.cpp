@@ -6,6 +6,7 @@
 #include "common.h"
 
 #include <clocale>
+#include <cmath>
 #include <map>
 #include <vector>
 #include <string>
@@ -27,6 +28,11 @@ static std::string get_kv_str(struct gguf_context * ctx_gguf, const std::string 
 static float get_kv_f32(struct gguf_context * ctx_gguf, const std::string & key) {
     int id = gguf_find_key(ctx_gguf, key.c_str());
     return id < 0 ? 0.0f : gguf_get_val_f32(ctx_gguf, id);
+}
+
+static bool get_kv_bool(struct gguf_context * ctx_gguf, const std::string & key) {
+    int id = gguf_find_key(ctx_gguf, key.c_str());
+    return id < 0 ? false : gguf_get_val_bool(ctx_gguf, id);
 }
 
 static void zeros(std::ofstream & file, size_t n) {
@@ -65,6 +71,7 @@ struct file_input {
     std::ifstream f_in;
     std::map<std::string, ggml_tensor *> tensors;
     float alpha;
+    bool use_rslora;
     float scale;
 
     file_input(std::string & fname, float scale): f_in(fname, std::ios::binary), scale(scale) {
@@ -74,6 +81,7 @@ struct file_input {
 
         ctx_gguf = load_gguf(fname, &ctx_meta);
         alpha = get_kv_f32(ctx_gguf, "adapter.lora.alpha");
+        use_rslora = get_kv_bool(ctx_gguf, "adapter.lora.use_rslora");
         printf("%s: loaded gguf from %s\n", __func__, fname.c_str());
 
         for (ggml_tensor * cur = ggml_get_first_tensor(ctx_meta); cur; cur = ggml_get_next_tensor(ctx_meta, cur)) {
@@ -366,7 +374,8 @@ struct lora_merge_ctx {
                 // scale
                 const float alpha = adapters[i]->alpha;
                 const float rank  = (float) inp_b[i]->ne[0];
-                const float scale = alpha ? adapters[i]->scale * alpha / rank : adapters[i]->scale;
+                const float denom = adapters[i]->use_rslora ? std::sqrt(rank) : rank;
+                const float scale = alpha ? adapters[i]->scale * alpha / denom : adapters[i]->scale;
                 delta = ggml_scale(ctx0, delta, scale);
                 cur = ggml_add(ctx0, delta, cur);
                 printf("%s :   + merging from adapter[%zu] type=%s\n", __func__, i, ggml_type_name(inp_a[i]->type));
