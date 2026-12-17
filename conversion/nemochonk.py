@@ -36,6 +36,31 @@ class NemoChonkModel(TextModel):
         self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
         self.hparams["n_kv_heads"] = [0 if "M" in b else self.hparams["n_kv_heads"] for b in self.blocks]
         self.hparams["hidden_dim"] = [self.hparams["hidden_dim"] if "-" in b else 0 for b in self.blocks]
+        self._merge_parts: dict[tuple[int, gguf.MODEL_TENSOR], dict[int, Tensor]] = {}
+
+    # shared-input matmuls written as one weight [a | b | ...], as qwen4exp does for its linear-attention layers
+    _SHARED_INPUT_MERGES = (
+        (re.compile(r"blk\.(\d+)\.attn_(q|k|v)\.weight$"),  T.ATTN_QKV,           ("q", "k", "v")),
+        (re.compile(r"blk\.(\d+)\.ssm_(beta|alpha)\.weight$"), T.SSM_BETA_ALPHA_CAT, ("beta", "alpha")),
+    )
+
+    def _merge_shared_input(self, new_name: str, data: Tensor):
+        if self.hparams.get("quantization_config") or hasattr(data, "get_lora_A_B") or data.dtype == torch.float8_e4m3fn:
+            yield new_name, data
+            return
+        for pattern, merged, kinds in self._SHARED_INPUT_MERGES:
+            match = pattern.match(new_name)
+            if match is None:
+                continue
+            bid = int(match.group(1))
+            parts = self._merge_parts.setdefault((bid, merged), {})
+            parts[kinds.index(match.group(2))] = data
+            if len(parts) < len(kinds):
+                return
+            del self._merge_parts[(bid, merged)]
+            yield self.format_tensor_name(merged, bid, ".weight"), torch.cat([parts[i] for i in range(len(kinds))], dim=0)
+            return
+        yield new_name, data
 
     @classmethod
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
@@ -134,6 +159,8 @@ class NemoChonkModel(TextModel):
                 self.gguf_writer.add_tensor(self.format_tensor_name(kind, bid), self._mxfp4_expert_tensor(loaders),
                                             raw_dtype=gguf.GGMLQuantizationType.MXFP4)
         super().prepare_tensors()
+        if self._merge_parts:
+            raise ValueError(f"NemoChonk merged weights missing a part: {sorted((bid, t.name) for bid, t in self._merge_parts)}")
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None):
         if name.startswith("mtp_"):
@@ -158,7 +185,7 @@ class NemoChonkModel(TextModel):
             data_torch = -torch.exp(data_torch)
         elif bid is not None and "M" in self.blocks[bid] and name.endswith((".attention.wk.weight", ".attention.wv.weight", ".attention.w_beta.weight")):
             data_torch = self._reorder_updates(data_torch)
-        yield self.map_tensor_name(name), data_torch
+        yield from self._merge_shared_input(self.map_tensor_name(name), data_torch)
 
     def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
         if name.endswith(".retention_logit.weight"):

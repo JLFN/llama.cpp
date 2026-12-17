@@ -119,14 +119,16 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
             const int64_t r = hparams.ssm_householder_count;
             const int64_t k = hparams.ssm_d_conv;
 
-            l.wq         = create_tensor(tn(LLM_TENSOR_ATTN_Q,       "weight", i), {n_embd, d}, 0);
-            l.wk         = create_tensor(tn(LLM_TENSOR_ATTN_K,       "weight", i), {n_embd, d*r}, 0);
-            l.wv         = create_tensor(tn(LLM_TENSOR_ATTN_V,       "weight", i), {n_embd, v*r}, 0);
+            create_tensor_qkv(l, i, n_embd, d, d*r, v*r, 0);
             l.wo         = create_tensor(tn(LLM_TENSOR_ATTN_OUT,     "weight", i), {v, n_embd}, 0);
             l.wg         = create_tensor(tn(LLM_TENSOR_ATTN_GATE,    "weight", i), {n_embd, v}, 0);
             l.ssm_conv1d = create_tensor(tn(LLM_TENSOR_SSM_CONV1D,   "weight", i), {k, d + r*(d + v)}, 0);
-            l.ssm_alpha  = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,    "weight", i), {n_embd, h}, 0);
-            l.ssm_beta   = create_tensor(tn(LLM_TENSOR_SSM_BETA,     "weight", i), {n_embd, h*r}, 0);
+            l.ssm_beta_alpha_cat = create_tensor(tn(LLM_TENSOR_SSM_BETA_ALPHA_CAT, "weight", i),
+                    {n_embd, h*r + h}, TENSOR_NOT_REQUIRED | TENSOR_SKIP_IF_VIRTUAL);
+            if (!l.ssm_beta_alpha_cat) {
+                l.ssm_alpha  = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,    "weight", i), {n_embd, h}, 0);
+                l.ssm_beta   = create_tensor(tn(LLM_TENSOR_SSM_BETA,     "weight", i), {n_embd, h*r}, 0);
+            }
             l.ssm_a      = create_tensor(tn(LLM_TENSOR_SSM_A_NOSCAN, "weight", i), {h}, 0);
             l.ssm_dt_b   = create_tensor(tn(LLM_TENSOR_SSM_DT,       "bias",   i), {h}, 0);
             l.ssm_norm   = create_tensor(tn(LLM_TENSOR_SSM_NORM,     "weight", i), {v}, 0);
@@ -134,9 +136,7 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
             const int64_t h = hparams.indexer_n_head;
             const int64_t d = hparams.indexer_head_size;
 
-            l.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), {n_embd, n_embd_head_k*n_head}, 0);
-            l.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), {n_embd, hparams.n_embd_k_gqa(i)}, 0);
-            l.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), {n_embd, hparams.n_embd_v_gqa(i)}, 0);
+            create_tensor_qkv(l, i, n_embd, n_embd_head_k*n_head, hparams.n_embd_k_gqa(i), hparams.n_embd_v_gqa(i), 0);
             l.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_v*n_head, n_embd}, 0);
 
             l.indexer_q_norm   = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM,   "weight", i), {n_embd}, 0);
@@ -284,9 +284,23 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
 
 ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
     const auto & l = model.layers[il];
-    auto * q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x), n_embd_head_k, n_head, n_tokens);
-    auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, x), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
-    auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, x), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
+    ggml_tensor * q = nullptr;
+    ggml_tensor * k = nullptr;
+    ggml_tensor * v = nullptr;
+    const int64_t n_kv = hparams.n_head_kv(il);
+    if (l.wqkv) {
+        auto * qkv = build_lora_mm(l.wqkv, x);
+        const int64_t q_w = n_embd_head_k*n_head;
+        const int64_t k_w = n_embd_head_k*n_kv;
+        const int64_t es  = ggml_element_size(qkv);
+        q = ggml_view_3d(ctx0, qkv, n_embd_head_k, n_head, n_tokens, n_embd_head_k*es, qkv->nb[1], 0);
+        k = ggml_view_3d(ctx0, qkv, n_embd_head_k, n_kv,   n_tokens, n_embd_head_k*es, qkv->nb[1], q_w*es);
+        v = ggml_view_3d(ctx0, qkv, n_embd_head_v, n_kv,   n_tokens, n_embd_head_v*es, qkv->nb[1], (q_w + k_w)*es);
+    } else {
+        q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x), n_embd_head_k, n_head, n_tokens);
+        k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, x), n_embd_head_k, n_kv,   n_tokens);
+        v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, x), n_embd_head_v, n_kv,   n_tokens);
+    }
     auto * mask = build_indexer_mask(inp, x, il);
     return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, mask);
 }
@@ -360,8 +374,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     const int64_t channels = h*(d + r*(d + v));
     GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
 
-    auto * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
-    qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
+    auto * qkv = l.wqkv ? build_lora_mm(l.wqkv, x)
+                        : ggml_concat(ctx0, ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0), build_lora_mm(l.wv, x), 0);
     qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
     auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
@@ -373,8 +387,19 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     auto * q     = build_gdn_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
     auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
     auto * value = part(h*d*(1 + r), v, r);
-    auto * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x));
-    auto * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
+    ggml_tensor * beta = nullptr;
+    ggml_tensor * alpha = nullptr;
+    if (l.ssm_beta_alpha_cat) {
+        auto * ba = build_lora_mm(l.ssm_beta_alpha_cat, x);
+        const int64_t beta_w = h*r;
+        beta  = ggml_view_2d(ctx0, ba, beta_w, n_tokens, ba->nb[1], 0);
+        alpha = ggml_view_2d(ctx0, ba, h,      n_tokens, ba->nb[1], beta_w*ggml_element_size(ba));
+    } else {
+        beta  = build_lora_mm(l.ssm_beta,  x);
+        alpha = build_lora_mm(l.ssm_alpha, x);
+    }
+    beta = ggml_sigmoid(ctx0, beta);
+    auto * g = ggml_softplus(ctx0, ggml_add(ctx0, alpha, l.ssm_dt_b));
     g = ggml_mul(ctx0, g, l.ssm_a);
     if (hparams.ssm_decay_min < 0.0f) {
         g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
