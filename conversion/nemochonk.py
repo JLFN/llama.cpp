@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from typing import Callable
 
@@ -40,9 +41,11 @@ class NemoChonkModel(TextModel):
         self.hparams["n_kv_heads"] = [0 if "M" in b else self.hparams["n_kv_heads"] for b in self.blocks]
         self.hparams["hidden_dim"] = [self.hparams["hidden_dim"] if "-" in b else 0 for b in self.blocks]
         self._merge_parts: dict[tuple[int, gguf.MODEL_TENSOR], dict[int, Tensor]] = {}
-        self._experts_q8 = self.ftype == gguf.LlamaFileType.MOSTLY_Q8_0
-        if self._experts_q8:
-            # keep the router F32 for Q8 files like the other Q8 model formats
+        # Experimental hybrid layout: MXFP4 routed experts, Q4_0 dense trunk and output head, Q8 attention and latent projections
+        self._hybrid_q4 = os.environ.get("NEMOCHONK_HYBRID_Q4", "") not in ("", "0")
+        self._experts_q8 = self.ftype == gguf.LlamaFileType.MOSTLY_Q8_0 and not self._hybrid_q4
+        if self._experts_q8 or self._hybrid_q4:
+            # keep the router F32 for Q8 and hybrid files like the other Q8 model formats
             self._SHARED_INPUT_MERGES = tuple(m for m in self._SHARED_INPUT_MERGES if m[1] != T.FFN_GATE_INP_LATENT_DOWN)
 
     # shared-input matmuls written as one weight [a | b | ...], as qwen4exp does for its linear-attention layers
@@ -205,4 +208,12 @@ class NemoChonkModel(TextModel):
     def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
         if name.endswith(".retention_logit.weight"):
             return gguf.GGMLQuantizationType.F32
+        if self._hybrid_q4 and n_dims >= 2:
+            if new_name == "output.weight":
+                return gguf.GGMLQuantizationType.Q4_0
+            is_gdp = bid is not None and 0 <= bid < len(self.blocks) and "M" in self.blocks[bid]
+            if new_name.startswith("blk.") and (
+                    new_name.endswith((".ffn_up_shexp.weight", ".ffn_down_shexp.weight", ".ffn_up.weight", ".ffn_down.weight")) or
+                    (is_gdp and new_name.endswith((".attn_qkv.weight", ".attn_output.weight", ".attn_gate.weight")))):
+                return gguf.GGMLQuantizationType.Q4_0
         return super().tensor_force_quant(name, new_name, bid, n_dims)
