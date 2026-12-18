@@ -1190,6 +1190,10 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
     return true;
 }
 
+uint64_t ggml_gallocr_get_buffer_gen(ggml_gallocr_t galloc) {
+    return galloc && galloc->pool ? galloc->pool->gen : 0;
+}
+
 size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
     GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
 

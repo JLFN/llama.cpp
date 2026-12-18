@@ -397,6 +397,15 @@ extern "C" {
     // The correct way to use this API is to discard the deallocated tensors and create new ones.
     GGML_API void                 ggml_backend_sched_reset(ggml_backend_sched_t sched);
 
+    // Cached graph plan: captures the allocated graph and its input copies so switching between
+    // multiple cached graphs in a caller pool skips the split and alloc steps without touching VRAM.
+    typedef struct ggml_backend_sched_plan * ggml_backend_sched_plan_t;
+
+    GGML_API ggml_backend_sched_plan_t ggml_backend_sched_plan_capture(ggml_backend_sched_t sched);
+    GGML_API bool                      ggml_backend_sched_plan_is_valid(ggml_backend_sched_t sched, ggml_backend_sched_plan_t plan);
+    GGML_API enum ggml_status          ggml_backend_sched_plan_compute_async(ggml_backend_sched_t sched, ggml_backend_sched_plan_t plan);
+    GGML_API void                      ggml_backend_sched_plan_free(ggml_backend_sched_plan_t plan);
+
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
 

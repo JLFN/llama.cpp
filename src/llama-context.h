@@ -290,6 +290,7 @@ public:
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
+    ggml_status graph_compute_plan(ggml_backend_sched_plan_t plan, bool batched);
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
@@ -482,11 +483,25 @@ private:
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
-    // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
-    std::array<llm_graph_result_ptr, 2> gf_res_prev;
+    // LRU pool of cached graph results and scheduler plans across speculative widths and phases.
+    // Separate slots also give batches with and without outputs distinct CUDA graph cache keys.
+    static constexpr size_t GF_RES_CACHE_SIZE = 16;
+    struct sched_plan_deleter {
+        void operator()(ggml_backend_sched_plan_t p) const {
+            ggml_backend_sched_plan_free(p);
+        }
+    };
+    using sched_plan_ptr = std::unique_ptr<ggml_backend_sched_plan, sched_plan_deleter>;
+
+    std::array<llm_graph_result_ptr, GF_RES_CACHE_SIZE> gf_res_prev;
+    std::array<sched_plan_ptr,       GF_RES_CACHE_SIZE> gf_res_plans;
+    std::array<uint64_t,             GF_RES_CACHE_SIZE> gf_res_lru = {};
+    uint64_t                                            gf_res_lru_clock = 0;
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    void clear_gf_res_cache();
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
