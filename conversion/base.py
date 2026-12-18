@@ -1318,7 +1318,11 @@ class ModelBase:
         raw = torch.cat((s.unsqueeze(-1), qs.to(torch.uint8)), dim=-1)
         return raw.reshape(rows, n_blocks * 17).cpu().numpy()
 
-    def _mxfp4_expert_tensor(self, loaders: list[tuple[Callable[[], Tensor], Callable[[], Tensor]]]):
+    def _mxfp4_expert_tensor(
+        self,
+        loaders: list[tuple[Callable[[], Tensor], Callable[[], Tensor]]],
+        out_type: gguf.GGMLQuantizationType = gguf.GGMLQuantizationType.MXFP4,
+    ):
         """
         One stacked [n_expert, rows, cols] MXFP4 tensor, built lazily.
 
@@ -1326,18 +1330,26 @@ class ModelBase:
         this eagerly (like the DeepSeek-V4 path does) keeps every expert in
         memory at once. lazy means only the tensor being written is resident.
         """
+        if out_type not in (gguf.GGMLQuantizationType.MXFP4, gguf.GGMLQuantizationType.Q8_0):
+            raise ValueError(f"Unsupported MXFP4 expert output type: {out_type.name}")
         # meta shapes, so this does not read any weights
         rows, packed_cols = loaders[0][0]().shape
         n_blocks = (packed_cols * 2) // 32
-        byte_shape = (len(loaders), rows, n_blocks * 17)
+        row_bytes = n_blocks * (17 if out_type == gguf.GGMLQuantizationType.MXFP4 else 34)
+        byte_shape = (len(loaders), rows, row_bytes)
 
         def load(fns: list[tuple[Callable[[], Tensor], Callable[[], Tensor]]]) -> np.ndarray:
             out = np.empty(byte_shape, dtype=np.uint8)
             for eid, (packed_fn, scale_fn) in enumerate(fns):
-                out[eid] = self.repack_mxfp4_blocks(
+                raw = self.repack_mxfp4_blocks(
                     LazyTorchTensor.to_eager(packed_fn()),
                     LazyTorchTensor.to_eager(scale_fn()),
                 )
+                if out_type == gguf.GGMLQuantizationType.MXFP4:
+                    out[eid] = raw
+                else:
+                    w = gguf.quants.dequantize(raw, gguf.GGMLQuantizationType.MXFP4)
+                    out[eid] = gguf.quants.quantize(w, gguf.GGMLQuantizationType.Q8_0)
             return out
 
         # loaders goes through args, not the closure, so that `func` matches

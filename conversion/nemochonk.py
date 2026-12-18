@@ -37,11 +37,17 @@ class NemoChonkModel(TextModel):
         self.hparams["n_kv_heads"] = [0 if "M" in b else self.hparams["n_kv_heads"] for b in self.blocks]
         self.hparams["hidden_dim"] = [self.hparams["hidden_dim"] if "-" in b else 0 for b in self.blocks]
         self._merge_parts: dict[tuple[int, gguf.MODEL_TENSOR], dict[int, Tensor]] = {}
+        self._experts_q8 = self.ftype == gguf.LlamaFileType.MOSTLY_Q8_0
+        if self._experts_q8:
+            # keep the router F32 for Q8 files like the other Q8 model formats
+            self._SHARED_INPUT_MERGES = tuple(m for m in self._SHARED_INPUT_MERGES if m[1] != T.FFN_GATE_INP_LATENT_DOWN)
 
     # shared-input matmuls written as one weight [a | b | ...], as qwen4exp does for its linear-attention layers
     _SHARED_INPUT_MERGES = (
         (re.compile(r"blk\.(\d+)\.attn_(q|k|v)\.weight$"),  T.ATTN_QKV,           ("q", "k", "v")),
         (re.compile(r"blk\.(\d+)\.ssm_(beta|alpha)\.weight$"), T.SSM_BETA_ALPHA_CAT, ("beta", "alpha")),
+        (re.compile(r"blk\.(\d+)\.(ffn_gate_inp|ffn_latent_down)\.weight$"),
+         T.FFN_GATE_INP_LATENT_DOWN, ("ffn_gate_inp", "ffn_latent_down")),
     )
 
     def _merge_shared_input(self, new_name: str, data: Tensor):
@@ -156,8 +162,14 @@ class NemoChonkModel(TextModel):
                 for eid in range(self.hparams["moe"]["num_experts"]):
                     name = f"{prefix}{eid}.{proj}.weight"
                     loaders.append((self.model_tensors.pop(name), self.model_tensors.pop(name + "_scale")))
-                self.gguf_writer.add_tensor(self.format_tensor_name(kind, bid), self._mxfp4_expert_tensor(loaders),
-                                            raw_dtype=gguf.GGMLQuantizationType.MXFP4)
+                name = self.format_tensor_name(kind, bid)
+                if self._experts_q8:
+                    self.gguf_writer.add_tensor(name, self._mxfp4_expert_tensor(loaders, gguf.GGMLQuantizationType.Q8_0),
+                                                raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+                else:
+                    self._prec_a4[name] = False
+                    self.gguf_writer.add_tensor(name, self._mxfp4_expert_tensor(loaders),
+                                                raw_dtype=gguf.GGMLQuantizationType.MXFP4)
         super().prepare_tensors()
         if self._merge_parts:
             raise ValueError(f"NemoChonk merged weights missing a part: {sorted((bid, t.name) for bid, t in self._merge_parts)}")

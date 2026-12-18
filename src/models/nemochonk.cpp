@@ -170,9 +170,13 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
                 l.hc_moe_read = create_tensor(tn(LLM_TENSOR_HC_MOE_READ, "weight", i), {n_stream}, 0);
             }
             l.ffn_pre_exp_norm = create_tensor(tn(LLM_TENSOR_FFN_PRE_EXP_NORM, "weight", i), {n_embd}, draft ? TENSOR_NOT_REQUIRED : 0);
-            l.ffn_gate_inp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", i), {n_embd, n_expert}, 0);
+            l.ffn_gate_inp_latent_down = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_LATENT_DOWN, "weight", i),
+                    {n_embd, n_expert + d}, TENSOR_NOT_REQUIRED);
+            if (!l.ffn_gate_inp_latent_down) {
+                l.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,    "weight", i), {n_embd, n_expert}, 0);
+                l.ffn_latent_down = create_tensor(tn(LLM_TENSOR_FFN_LATENT_DOWN, "weight", i), {n_embd, d}, 0);
+            }
             l.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_expert}, 0);
-            l.ffn_latent_down  = create_tensor(tn(LLM_TENSOR_FFN_LATENT_DOWN,  "weight", i), {n_embd, d}, 0);
             l.ffn_latent_up    = create_tensor(tn(LLM_TENSOR_FFN_LATENT_UP,    "weight", i), {d, n_embd}, 0);
             l.ffn_routed_norm  = create_tensor(tn(LLM_TENSOR_FFN_ROUTED_NORM,  "weight", i), {d}, 0);
             l.ffn_up_exps      = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,      "weight", i), {d, f, n_expert}, 0);
@@ -213,15 +217,44 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
     auto * x = build_inp_embd(model.tok_embd);
 
     const int64_t n_stream = hparams.dsv4_hc_mult;
-    auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
+    const bool hc_fused = cparams.fused_dsv4_hc_pre && cparams.fused_dsv4_hc_post;
+
+    ggml_tensor * streams = hc_fused
+        ? ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, x, n_embd, 1, n_tokens), n_embd, n_stream, n_tokens, 1)
+        : ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
+
     auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
-        auto * sum = build_lora_mm(weights, streams);
-        return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
+        ggml_tensor * sum = nullptr;
+        if (hc_fused) {
+            // static read weights broadcast over the tokens
+            ggml_tensor * w = ggml_view_2d(ctx0, weights, n_stream, n_tokens, 0, 0);
+            sum = ggml_dsv4_hc_pre(ctx0, streams, w);
+            if (il >= 0) {
+                res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, sum, il});
+            }
+        } else {
+            sum = build_lora_mm(weights, streams);
+            sum = ggml_reshape_2d(ctx0, sum, n_embd, n_tokens);
+        }
+        return build_norm(sum, norm, nullptr, LLM_NORM_RMS, il);
     };
-    auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
-        auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
-        auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
-        streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
+    auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update, int il) {
+        if (hc_fused) {
+            // static write weights broadcast over the tokens; the retention matrix is diagonal
+            // (conversion/nemochonk.py), so it is its own transpose
+            ggml_tensor * post = ggml_view_2d(ctx0, weights, n_stream, n_tokens, 0, 0);
+            ggml_tensor * comb = ggml_transpose(ctx0, mix);
+            comb->ne[2] = n_tokens;
+            comb->ne[3] = 1;
+            comb->nb[2] = 0;
+            comb->nb[3] = 0;
+            streams = ggml_dsv4_hc_post(ctx0, update, streams, post, comb);
+            res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, streams, il});
+        } else {
+            auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
+            auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
+            streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
+        }
     };
 
     for (int il = 0; il < n_layer; ++il) {
@@ -235,7 +268,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         } else {
             cur = build_mqa(inp, cur, il);
         }
-        write(l.hc_attn_mix, l.hc_attn_write, cur);
+        write(l.hc_attn_mix, l.hc_attn_write, cur, il);
         if (l.ffn_norm) {
             cur = read(l.hc_ffn_read, l.ffn_norm, il);
             if (shortcut) {
@@ -248,7 +281,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
                         nullptr,
                         LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
             }
-            write(l.hc_ffn_mix, l.hc_ffn_write, cur);
+            write(l.hc_ffn_mix, l.hc_ffn_write, cur, il);
         }
         cb(streams, "l_out", il);
     }
@@ -312,15 +345,25 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
 
 ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
     const auto & l = model.layers[il];
-    auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
-    auto * latent = build_lora_mm(l.ffn_latent_down, routed);
+    const int64_t n_expert = hparams.n_expert;
+    const int64_t d        = hparams.moe_latent_size;
+    ggml_tensor * logits = nullptr;
+    ggml_tensor * latent = nullptr;
+    if (l.ffn_gate_inp_latent_down) {
+        auto * fused = build_lora_mm(l.ffn_gate_inp_latent_down, routed);
+        logits = ggml_view_2d(ctx0, fused, n_expert, fused->ne[1], fused->nb[1], 0);
+        latent = ggml_cont(ctx0, ggml_view_2d(ctx0, fused, d, fused->ne[1], fused->nb[1], (size_t) n_expert * fused->nb[0]));
+    } else {
+        logits = build_lora_mm(l.ffn_gate_inp, routed);
+        latent = build_lora_mm(l.ffn_latent_down, routed);
+    }
     latent = build_moe_ffn(latent,
             l.ffn_gate_inp,
             l.ffn_up_exps,
             nullptr,
             l.ffn_down_exps,
             l.ffn_exp_probs_b,
-            hparams.n_expert, hparams.n_expert_used(il),
+            n_expert, hparams.n_expert_used(il),
             LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
             hparams.expert_weights_scale,
             (llama_expert_gating_func_type) hparams.expert_gating_func,
