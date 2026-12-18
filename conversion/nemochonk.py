@@ -45,7 +45,7 @@ class NemoChonkModel(TextModel):
     )
 
     def _merge_shared_input(self, new_name: str, data: Tensor):
-        if self.hparams.get("quantization_config") or hasattr(data, "get_lora_A_B") or data.dtype == torch.float8_e4m3fn:
+        if self._fp8_e4m3_preserved or hasattr(data, "get_lora_A_B") or data.dtype == torch.float8_e4m3fn:
             yield new_name, data
             return
         for pattern, merged, kinds in self._SHARED_INPUT_MERGES:

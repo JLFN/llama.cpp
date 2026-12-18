@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -699,7 +700,13 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     // note: using a realistic top-k here makes the results unstable and hard to match between CPU and GPU
     //       a large value makes things deterministic since all data is selected by the indexer
     //ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,        uint32_t(8));
-    ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,        uint32_t(131072));
+    uint32_t indexer_top_k = 131072;
+    if (arch == LLM_ARCH_NEMOCHONK) {
+        if (const char * env = getenv("LLAMA_TEST_INDEXER_TOP_K")) {
+            indexer_top_k = (uint32_t) strtoul(env, nullptr, 10);
+        }
+    }
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,        indexer_top_k);
 
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE,   uint32_t(4));
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL,        uint32_t(4));
@@ -1830,6 +1837,152 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
     return all_ok ? 0 : 1;
 }
 
+// NemoChonk sparse attention: the row-list path must match the dense top-k mask path
+static int test_nemochonk_sparse(const size_t seed, const float stdev, const int verbosity) {
+    GGML_UNUSED(verbosity);
+    const char * old_top_k = getenv("LLAMA_TEST_INDEXER_TOP_K");
+    const char * old_disable = getenv("LLAMA_KV_ROWS_DISABLE");
+    const std::string top_k_saved = old_top_k ? old_top_k : "";
+    const std::string disable_saved = old_disable ? old_disable : "";
+    const bool had_top_k = old_top_k != nullptr;
+    const bool had_disable = old_disable != nullptr;
+
+    setenv("LLAMA_TEST_INDEXER_TOP_K", "8", 1);
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_NEMOCHONK, true);
+
+    auto set_env = [](const char * name, const std::string * value) {
+        if (value) {
+            setenv(name, value->c_str(), 1);
+        } else {
+            unsetenv(name);
+        }
+    };
+
+    auto make = [&](const std::vector<ggml_backend_dev_t> & devs, uint32_t n_seq_max, bool kv_unified, uint32_t n_ubatch, bool disable_rows) {
+        if (disable_rows) {
+            setenv("LLAMA_KV_ROWS_DISABLE", "1", 1);
+        } else {
+            unsetenv("LLAMA_KV_ROWS_DISABLE");
+        }
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs);
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 0;
+        cp.n_threads = 4;
+        cp.n_threads_batch = 4;
+        cp.n_ubatch = n_ubatch;
+        cp.n_seq_max = n_seq_max;
+        cp.kv_unified = kv_unified;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        if (!ctx) {
+            throw std::runtime_error("failed to create NemoChonk sparse test context");
+        }
+        return std::make_pair(std::move(model), std::move(ctx));
+    };
+
+    struct entry {
+        llama_token  id;
+        llama_pos    pos;
+        llama_seq_id seq;
+    };
+    using batch_t = std::vector<entry>;
+
+    auto run = [](llama_model * model, llama_context * lctx, const std::vector<batch_t> & batches) {
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+        llama_memory_clear(llama_get_memory(lctx), true);
+        std::vector<float> out;
+        for (const auto & entries : batches) {
+            common_batch batch(lctx);
+            for (const auto & e : entries) {
+                batch.add(e.id, e.pos, e.seq, true);
+            }
+            if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                throw std::runtime_error("NemoChonk sparse test decode failed");
+            }
+            for (int32_t i = 0; i < batch.size(); ++i) {
+                const float * logits = llama_get_logits_ith(lctx, i);
+                if (!logits) {
+                    throw std::runtime_error("NemoChonk sparse test has no logits");
+                }
+                out.insert(out.end(), logits, logits + n_vocab);
+            }
+        }
+        return out;
+    };
+
+    const std::vector<llama_token> tokens = get_tokens(512, 128, seed + 12345);
+
+    batch_t prompt67;
+    for (uint32_t i = 0; i < 67; ++i) {
+        prompt67.push_back({tokens[i], (llama_pos) i, 0});
+    }
+
+    std::vector<batch_t> decode_batches;
+    {
+        batch_t pre;
+        for (uint32_t i = 0; i < 40; ++i) {
+            pre.push_back({tokens[i], (llama_pos) i, 0});
+        }
+        decode_batches.push_back(std::move(pre));
+        decode_batches.push_back({ {tokens[40], 40, 0} });
+        decode_batches.push_back({ {tokens[41], 41, 0} });
+    }
+
+    std::vector<batch_t> unified_batches;
+    {
+        batch_t s0, s1;
+        for (uint32_t i = 0; i < 24; ++i) {
+            s0.push_back({tokens[i], (llama_pos) i, 0});
+            s1.push_back({tokens[100 + i], (llama_pos) i, 1});
+        }
+        unified_batches.push_back(std::move(s0));
+        unified_batches.push_back(std::move(s1));
+        unified_batches.push_back({
+            {tokens[200], 24, 0}, {tokens[300], 24, 1},
+            {tokens[201], 25, 0}, {tokens[301], 25, 1},
+        });
+    }
+
+    bool all_ok = true;
+    auto check = [&](const char * device, const char * name, std::pair<llama_model_ptr, llama_context_ptr> & dense,
+                     std::pair<llama_model_ptr, llama_context_ptr> & rows, const std::vector<batch_t> & batches) {
+        const std::vector<float> ref = run(dense.first.get(), dense.second.get(), batches);
+        const std::vector<float> val = run(rows.first.get(), rows.second.get(), batches);
+        const double err = nmse(ref, val);
+        const bool ok = err <= 1e-4;
+        all_ok = all_ok && ok;
+        LOG("%s: NemoChonk sparse [%s] %-12s nmse = %.2e %s\n", __func__, device, name, err, ok ? "OK" : "FAIL");
+    };
+
+    std::vector<std::vector<ggml_backend_dev_t>> dev_sets;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        dev_sets.push_back({ ggml_backend_dev_get(i) });
+    }
+
+    for (const auto & devs : dev_sets) {
+        const char * device = ggml_backend_dev_name(devs[0]);
+        {
+            auto dense = make(devs, 1, false, 128, true);
+            auto rows  = make(devs, 1, false, 128, false);
+            check(device, "prompt67", dense, rows, { prompt67 });
+            check(device, "decode",   dense, rows, decode_batches);
+        }
+        {
+            auto dense = make(devs, 2, true, 128, true);
+            auto rows  = make(devs, 2, true, 128, false);
+            check(device, "unified", dense, rows, unified_batches);
+        }
+        {
+            auto dense = make(devs, 2, false, 128, true);
+            auto rows  = make(devs, 2, false, 128, false);
+            check(device, "multi-stream", dense, rows, unified_batches);
+        }
+    }
+
+    set_env("LLAMA_TEST_INDEXER_TOP_K", had_top_k ? &top_k_saved : nullptr);
+    set_env("LLAMA_KV_ROWS_DISABLE", had_disable ? &disable_saved : nullptr);
+    return all_ok ? 0 : 1;
+}
+
 struct kv_shift_move {
     llama_pos p0;
     llama_pos p1;
@@ -2362,6 +2515,9 @@ int main(int argc, char ** argv) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
         }
         const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_NEMOCHONK) && target_backend == nullptr) {
+            return test_nemochonk_sparse(seed, stdev, verbosity);
+        }
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {
             return test_llama4_rope_pattern(seed, stdev, verbosity);
         }

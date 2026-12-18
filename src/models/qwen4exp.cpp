@@ -939,50 +939,6 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }
 
-// the cells that ggml_top_k_mask keeps, as one list per group of n_group rows for ggml_flash_attn_ext_rows
-// internal op "ggml_internal_top_k_rows", see ggml_compute_forward_top_k_rows in ggml-cpu/ops.cpp
-//
-// top_k, score, blocks, extra: as in ggml_top_k_mask
-// type I32: [n_res, ceil(ne1/n_group), ne2, ne3] the cells of the picks that are live in any row of the group, in pick
-//           order, then the extra cells of each row of the group, then padding. dead picks, cells out of [0, n_kv)
-//           and the padding are -1
-// F16, F32: [n_res, ceil(ne1/n_group)*n_group, ne2, ne3] the mask of each row over its group's list: 0 where the entry
-//           is a cell of a live pick of the row or one of its own extra cells, else -inf. the rows past ne1 that
-//           complete the last group are -inf
-// a cell that is listed twice is attended twice, the picks and the extra cells of a row must not overlap
-static ggml_tensor * qsa_top_k_rows(
-        ggml_context * ctx,
-         ggml_tensor * top_k,
-         ggml_tensor * score,
-         ggml_tensor * blocks,
-         ggml_tensor * extra,
-             int64_t   n_kv,
-             int64_t   n_res,
-             int64_t   n_group,
-           ggml_type   type) {
-    GGML_ASSERT(type == GGML_TYPE_I32 || type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
-    GGML_ASSERT(top_k->type == GGML_TYPE_I32 && score->type == GGML_TYPE_F32);
-    GGML_ASSERT(blocks->type == GGML_TYPE_I32 && extra->type == GGML_TYPE_I32);
-    GGML_ASSERT(score->ne[1] == top_k->ne[1] && score->ne[2] == top_k->ne[2] && score->ne[3] == top_k->ne[3]);
-    GGML_ASSERT(extra->ne[1] == top_k->ne[1] && extra->ne[2] == top_k->ne[2] && extra->ne[3] == top_k->ne[3]);
-    GGML_ASSERT(blocks->ne[1] == score->ne[0] && blocks->ne[2] == 1 && blocks->ne[3] == 1);
-    GGML_ASSERT(n_kv > 0 && n_kv <= INT32_MAX);
-    // a group marks its rows in the bits of one 32-bit word per pick
-    GGML_ASSERT(n_group >= 1 && n_group <= 32);
-    GGML_ASSERT(n_res >= std::min(blocks->ne[1], n_group*top_k->ne[0])*blocks->ne[0] + n_group*extra->ne[0]);
-
-    const int64_t n_grp1 = (top_k->ne[1] + n_group - 1)/n_group;
-    const int64_t ne1    = type == GGML_TYPE_I32 ? n_grp1 : n_grp1*n_group;
-
-    ggml_tensor * args[] = { top_k, score, blocks, extra };
-    ggml_tensor * res = ggml_custom_4d(ctx, type, n_res, ne1, top_k->ne[2], top_k->ne[3], args, 4,
-            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_top_k_rows"));
-    const int32_t params[2] = { (int32_t) n_kv, (int32_t) n_group };
-    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
-
-    return res;
-}
-
 // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail, like the glm5-next k-pool indexer
 // a block is scored by one pooled key: the mean of its raw indexer keys, normed and rotated to its first member
 // returns the selection mask over the n_kv cells, or with row lists (inp_kpool->n_group > 0) the mask of each row
@@ -1119,11 +1075,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         const int64_t n_group = inp_kpool->n_group;
         const int64_t n_res   = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, n_group);
 
-        *sel_rows = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
+        *sel_rows = build_top_k_rows(top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
                 inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32); // [n_res, n_groups]
         cb(*sel_rows, "indexer_sel_rows", il);
 
-        ggml_tensor * sel = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
+        ggml_tensor * sel = build_top_k_rows(top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
                 inp_kpool->n_kv, n_res, n_group, type_mask); // [n_res, n_groups*n_group]
         cb(sel, "indexer_sel", il);
 

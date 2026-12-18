@@ -1421,7 +1421,8 @@ struct llm_graph_context {
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
                   float   kq_scale,
                     int   il,
-            ggml_tensor * mask = nullptr) const;
+            ggml_tensor * mask = nullptr,
+            ggml_tensor * mask_rows = nullptr) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 
@@ -1469,6 +1470,17 @@ struct llm_graph_context {
             ggml_tensor * kq_mask, // [n_kv, n_tokens/n_stream, 1, n_stream]
             ggml_tensor * top_k,   // [n_top, n_tokens]
                     int   il) const;
+
+    // the cells of the live picks, grouped for ggml_flash_attn_ext_rows, see ggml_compute_forward_top_k_rows
+    ggml_tensor * build_top_k_rows(
+            ggml_tensor * top_k,   // [n_top, n_tokens, ne2, ne3]
+            ggml_tensor * score,   // [n_pick, n_tokens, ne2, ne3]
+            ggml_tensor * blocks,  // nullable [n_blk, n_pick, 1, 1]
+            ggml_tensor * extra,   // nullable [n_extra, n_tokens, ne2, ne3]
+                int64_t   n_kv,
+                int64_t   n_res,
+                int64_t   n_group,
+              ggml_type   type) const;
 
     llm_graph_input_attn_kv_iswa * build_attn_inp_kv_iswa() const;
 

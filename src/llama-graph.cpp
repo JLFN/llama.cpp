@@ -74,7 +74,7 @@ static bool can_reuse_attn_mask(
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_rows_attn_inp ? mctx->get_n_kv_rows() : 0;
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
 
@@ -111,7 +111,7 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     attn_mask.n_kv = mctx->get_n_kv();
 
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_rows_attn_inp ? mctx->get_n_kv_rows() : 0;
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
@@ -3579,7 +3579,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * v_mla, // TODO: remove
             float     kq_scale,
             int       il,
-        ggml_tensor * mask) const {
+        ggml_tensor * mask,
+        ggml_tensor * mask_rows) const {
     GGML_ASSERT(v_mla == nullptr);
 
     if (inp->self_k_rot[il]) {
@@ -3625,10 +3626,23 @@ ggml_tensor * llm_graph_context::build_attn(
     }
 
     auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
-    const auto & kv_rows = inp->self_attn_mask.rows;
+    auto * kv_rows = mask_rows ? mask_rows : inp->self_attn_mask.rows;
+
+    const int64_t n_tokens_in = q->ne[2];
+    if (mask_rows) {
+        GGML_ASSERT(kq_mask != nullptr);
+        GGML_ASSERT(k->ne[3] == 1);
+        GGML_ASSERT(kq_mask->ne[1] % mask_rows->ne[1] == 0);
+        const int64_t n_group = kq_mask->ne[1]/mask_rows->ne[1];
+        kq_mask = ggml_reshape_4d(ctx0, kq_mask, kq_mask->ne[0], n_group, 1, mask_rows->ne[1]);
+        q = ggml_pad(ctx0, q, 0, 0, n_group*mask_rows->ne[1] - n_tokens_in, 0);
+    }
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+    if (mask_rows) {
+        cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens_in, cur->nb[1], 0);
+    }
     cb(cur, "kqv_out", il);
 
     if (inp->self_v_rot[il]) {
@@ -3768,6 +3782,52 @@ ggml_tensor * llm_graph_context::build_top_k_mask(
 
     // combine with the original kq mask
     return ggml_add(ctx0, kq_mask_top_k, kq_mask);
+}
+
+// the cells that ggml_top_k_mask keeps, as one list per group of n_group rows for ggml_flash_attn_ext_rows
+// internal op "ggml_internal_top_k_rows", see ggml_compute_forward_top_k_rows in ggml-cpu/ops.cpp
+//
+// top_k, score, blocks, extra: as in ggml_top_k_mask
+// type I32: [n_res, ceil(ne1/n_group), ne2, ne3] the cells of the picks that are live in any row of the group, in pick
+//           order, then the extra cells of each row of the group, then padding. dead picks, cells out of [0, n_kv)
+//           and the padding are -1
+// F16, F32: [n_res, ceil(ne1/n_group)*n_group, ne2, ne3] the mask of each row over its group's list: 0 where the entry
+//           is a cell of a live pick of the row or one of its own extra cells, else -inf. the rows past ne1 that
+//           complete the last group are -inf
+// a cell that is listed twice is attended twice, the picks and the extra cells of a row must not overlap
+ggml_tensor * llm_graph_context::build_top_k_rows(
+        ggml_tensor * top_k,
+        ggml_tensor * score,
+        ggml_tensor * blocks,
+        ggml_tensor * extra,
+            int64_t   n_kv,
+            int64_t   n_res,
+            int64_t   n_group,
+          ggml_type   type) const {
+    GGML_ASSERT(type == GGML_TYPE_I32 || type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
+    GGML_ASSERT(top_k->type == GGML_TYPE_I32 && score->type == GGML_TYPE_F32);
+    GGML_ASSERT(!blocks || (blocks->type == GGML_TYPE_I32 && blocks->ne[1] == score->ne[0] && blocks->ne[2] == 1 && blocks->ne[3] == 1));
+    GGML_ASSERT(!extra || (extra->type == GGML_TYPE_I32 &&
+            extra->ne[1] == top_k->ne[1] && extra->ne[2] == top_k->ne[2] && extra->ne[3] == top_k->ne[3]));
+    GGML_ASSERT(score->ne[1] == top_k->ne[1] && score->ne[2] == top_k->ne[2] && score->ne[3] == top_k->ne[3]);
+    GGML_ASSERT(n_kv > 0 && n_kv <= INT32_MAX);
+    // a group marks its rows in the bits of one 32-bit word per pick
+    GGML_ASSERT(n_group >= 1 && n_group <= 32);
+    const int64_t n_pick  = blocks ? blocks->ne[1] : score->ne[0];
+    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    const int64_t n_extra = extra ? extra->ne[0] : 0;
+    GGML_ASSERT(n_res >= std::min(n_pick, n_group*top_k->ne[0])*n_blk + n_group*n_extra);
+
+    const int64_t n_grp1 = (top_k->ne[1] + n_group - 1)/n_group;
+    const int64_t ne1    = type == GGML_TYPE_I32 ? n_grp1 : n_grp1*n_group;
+
+    ggml_tensor * args[] = { top_k, score, blocks, extra };
+    ggml_tensor * res = ggml_custom_4d(ctx0, type, n_res, ne1, top_k->ne[2], top_k->ne[3], args, 4,
+            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_top_k_rows"));
+    const int32_t params[2] = { (int32_t) n_kv, (int32_t) n_group };
+    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+
+    return res;
 }
 
 ggml_tensor * llm_graph_context::build_attn(

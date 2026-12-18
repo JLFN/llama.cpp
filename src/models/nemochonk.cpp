@@ -296,13 +296,18 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
         q = ggml_view_3d(ctx0, qkv, n_embd_head_k, n_head, n_tokens, n_embd_head_k*es, qkv->nb[1], 0);
         k = ggml_view_3d(ctx0, qkv, n_embd_head_k, n_kv,   n_tokens, n_embd_head_k*es, qkv->nb[1], q_w*es);
         v = ggml_view_3d(ctx0, qkv, n_embd_head_v, n_kv,   n_tokens, n_embd_head_v*es, qkv->nb[1], (q_w + k_w)*es);
+        // the views are strided along tokens, which some backend kernels do not support
+        q = ggml_cont(ctx0, q);
+        k = ggml_cont(ctx0, k);
+        v = ggml_cont(ctx0, v);
     } else {
         q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x), n_embd_head_k, n_head, n_tokens);
         k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, x), n_embd_head_k, n_kv,   n_tokens);
         v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, x), n_embd_head_v, n_kv,   n_tokens);
     }
-    auto * mask = build_indexer_mask(inp, x, il);
-    return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, mask);
+    ggml_tensor * sel_rows = nullptr;
+    auto * mask = build_indexer_mask(inp, x, il, &sel_rows);
+    return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, mask, sel_rows);
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
@@ -330,12 +335,21 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
     return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
 }
 
-ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
+static uint32_t nemochonk_sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
+    if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
+        return 0;
+    }
+    return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+}
+
+ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, ggml_tensor ** sel_rows) {
     const auto & l = model.layers[il];
     const auto * cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
     const auto * attn = inp->get_attn();
     const int64_t dim = hparams.indexer_head_size;
     const int64_t heads = hparams.indexer_n_head;
+
+    *sel_rows = nullptr;
 
     auto * k = build_lora_mm(l.indexer_attn_k, x);
     k = build_norm(k, l.indexer_k_norm, l.indexer_k_norm_b, LLM_NORM, il);
@@ -360,6 +374,23 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
     cb(scores, "indexer_score", il);
     auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
     cb(indices, "indexer_top_k", il);
+
+    const int64_t n_group = nemochonk_sel_group(cparams, ubatch);
+    if (n_group > 0 && streams == 1) {
+        const int64_t n_kv  = keys->ne[2];
+        const int64_t n_res = GGML_PAD(std::min(n_kv, n_group*hparams.indexer_top_k), 256);
+        const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+        *sel_rows = build_top_k_rows(indices, scores, nullptr, nullptr, n_kv, n_res, n_group, GGML_TYPE_I32);
+        cb(*sel_rows, "indexer_sel_rows", il);
+        ggml_tensor * sel = build_top_k_rows(indices, scores, nullptr, nullptr, n_kv, n_res, n_group, type_mask);
+        cb(sel, "indexer_sel", il);
+
+        res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, *sel_rows, il});
+        res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, sel, il});
+        return sel;
+    }
+
     return build_top_k_mask(mask, indices, il);
 }
 
@@ -392,8 +423,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     if (l.ssm_beta_alpha_cat) {
         auto * ba = build_lora_mm(l.ssm_beta_alpha_cat, x);
         const int64_t beta_w = h*r;
-        beta  = ggml_view_2d(ctx0, ba, beta_w, n_tokens, ba->nb[1], 0);
-        alpha = ggml_view_2d(ctx0, ba, h,      n_tokens, ba->nb[1], beta_w*ggml_element_size(ba));
+        beta  = ggml_cont(ctx0, ggml_view_2d(ctx0, ba, beta_w, n_tokens, ba->nb[1], 0));
+        alpha = ggml_cont(ctx0, ggml_view_2d(ctx0, ba, h,      n_tokens, ba->nb[1], beta_w*ggml_element_size(ba)));
     } else {
         beta  = build_lora_mm(l.ssm_beta,  x);
         alpha = build_lora_mm(l.ssm_alpha, x);

@@ -404,6 +404,9 @@ llama_context::llama_context(
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
     // resolved after flash attention, see resolve_fused_ops()
+    // NemoChonk builds its own row lists from the indexer top-k and needs the dense input mask for the indexer
+    cparams.kv_rows_attn_inp = cparams.kv_unified && model.arch != LLM_ARCH_NEMOCHONK;
+
     {
         cparams.fused_kv_rows = false;
 
@@ -411,8 +414,9 @@ llama_context::llama_context(
         if (!LLAMA_KV_ROWS_DISABLE) {
             // a unified cache attends to the cells of each sequence only
             // the k-pool (QSA) selection attends through row lists whenever the cache has a single stream
-            cparams.auto_fkvr = (cparams.kv_unified && model.arch != LLM_ARCH_NEMOCHONK) ||
-                                (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
+            cparams.auto_fkvr = cparams.kv_rows_attn_inp ||
+                                (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1) ||
+                                (model.arch == LLM_ARCH_NEMOCHONK && (cparams.kv_unified || cparams.n_seq_max == 1));
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
