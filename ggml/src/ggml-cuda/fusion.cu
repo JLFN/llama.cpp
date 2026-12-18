@@ -1769,10 +1769,329 @@ static void ggml_cuda_gather_ssm_conv_state(ggml_cgraph * cgraph, int silu_idx, 
     }
 }
 
+// NemoChonk householder GDN: q/k/value are padded to r steps per token, q is active at
+// sub-step r-1, the gate at sub-step 0; beta carries all r sub-steps
+struct ggml_cuda_gdn_prologue_house {
+    ggml_tensor * q_rn, * q_sc, * q_pad, * q_rs, * q_raw;
+    ggml_tensor * k_rn, * k_sc, * k_rs, * k_raw;
+    ggml_tensor * v_pad, * v_rs, * v_raw;
+    ggml_tensor * add, * sp, * mul, * g_rs_in, * g_pad, * g_rs_out;
+    ggml_tensor * beta_sig, * beta_rs, * beta_raw;
+    ggml_tensor * alpha, * dt, * a;
+    int64_t       r;
+    int64_t       d_v;
+};
+
+static bool ggml_cuda_pad_params_match(const ggml_tensor * t, const int32_t p[8]) {
+    for (int k = 0; k < 8; ++k) {
+        if (ggml_get_op_params_i32(t, k) != p[k]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool ggml_cuda_match_gdn_prologue_house(const ggml_cgraph * cgraph, int gdn_idx, ggml_cuda_gdn_prologue_house & h) {
+    const ggml_tensor * gdn = cgraph->nodes[gdn_idx];
+    if (gdn == nullptr || gdn->op != GGML_OP_GATED_DELTA_NET) {
+        return false;
+    }
+
+    h = {};
+    h.q_rs = gdn->src[0];
+    h.k_rs = gdn->src[1];
+    ggml_tensor * v = gdn->src[2];
+    h.g_rs_out = gdn->src[3];
+    h.beta_rs  = gdn->src[4];
+    if (!h.q_rs || !h.k_rs || !v || !h.g_rs_out || !h.beta_rs ||
+        h.q_rs->op != GGML_OP_RESHAPE || h.k_rs->op != GGML_OP_RESHAPE ||
+        h.g_rs_out->op != GGML_OP_RESHAPE || h.beta_rs->op != GGML_OP_RESHAPE) {
+        return false;
+    }
+
+    h.v_rs = v;
+    if (h.v_rs->op != GGML_OP_RESHAPE) {
+        return false;
+    }
+    h.v_pad = h.v_rs->src[0];
+    if (!h.v_pad || h.v_pad->op != GGML_OP_PAD) {
+        return false;
+    }
+    h.v_raw = h.v_pad->src[0];
+    if (!h.v_raw || h.v_raw->op != GGML_OP_VIEW) {
+        return false;
+    }
+
+    h.q_pad = h.q_rs->src[0];
+    h.k_sc  = h.k_rs->src[0];
+    h.g_pad = h.g_rs_out->src[0];
+    h.beta_sig = h.beta_rs->src[0];
+    if (!h.q_pad || !h.k_sc || !h.g_pad || !h.beta_sig ||
+        h.q_pad->op != GGML_OP_PAD || h.k_sc->op != GGML_OP_SCALE ||
+        h.g_pad->op != GGML_OP_PAD || h.beta_sig->op != GGML_OP_UNARY ||
+        ggml_get_unary_op(h.beta_sig) != GGML_UNARY_OP_SIGMOID) {
+        return false;
+    }
+
+    h.q_sc    = h.q_pad->src[0];
+    h.k_rn    = h.k_sc->src[0];
+    h.g_rs_in = h.g_pad->src[0];
+    h.beta_raw = h.beta_sig->src[0];
+    if (!h.q_sc || !h.k_rn || !h.g_rs_in || !h.beta_raw ||
+        h.q_sc->op != GGML_OP_SCALE || h.k_rn->op != GGML_OP_RMS_NORM ||
+        h.g_rs_in->op != GGML_OP_RESHAPE) {
+        return false;
+    }
+
+    h.q_rn  = h.q_sc->src[0];
+    h.k_raw = h.k_rn->src[0];
+    h.mul   = h.g_rs_in->src[0];
+    if (!h.q_rn || !h.k_raw || !h.mul ||
+        h.q_rn->op != GGML_OP_RMS_NORM || h.k_raw->op != GGML_OP_VIEW ||
+        h.mul->op != GGML_OP_MUL) {
+        return false;
+    }
+
+    h.q_raw = h.q_rn->src[0];
+    h.sp    = h.mul->src[0];
+    if (!h.q_raw || h.q_raw->op != GGML_OP_VIEW || !h.sp || h.sp->op != GGML_OP_UNARY ||
+        ggml_get_unary_op(h.sp) != GGML_UNARY_OP_SOFTPLUS) {
+        return false;
+    }
+
+    h.add   = h.sp->src[0];
+    h.a     = h.mul->src[1];
+    if (!h.add || h.add->op != GGML_OP_ADD || !h.a) {
+        return false;
+    }
+    h.alpha = h.add->src[0];
+    h.dt    = h.add->src[1];
+    if (!h.alpha || !h.dt) {
+        return false;
+    }
+
+    const int64_t S_v    = v->ne[0];
+    const int64_t H      = v->ne[1];
+    const int64_t n_steps = v->ne[2];
+    const int64_t n_seqs  = v->ne[3];
+    const int64_t r      = h.q_pad->ne[2];
+    if (S_v != 128 || H <= 0 || n_steps <= 0 || n_seqs <= 0 || r < 2 || n_steps % r != 0) {
+        return false;
+    }
+    const int64_t t_stat  = n_steps / r;
+    const int64_t n_tok   = t_stat * n_seqs;
+    h.r = r;
+
+    if (h.q_raw->ne[0] != 128 || h.q_raw->ne[1] != H || h.q_raw->ne[2] != 1 || h.q_raw->ne[3] != n_tok ||
+        h.q_sc->ne[0] != 128 || h.q_sc->ne[1] != H || h.q_sc->ne[2] != 1 || h.q_sc->ne[3] != n_tok ||
+        h.q_pad->ne[0] != 128 || h.q_pad->ne[1] != H || h.q_pad->ne[2] != r || h.q_pad->ne[3] != n_tok ||
+        h.q_rs->ne[0] != 128 || h.q_rs->ne[1] != H || h.q_rs->ne[2] != n_steps || h.q_rs->ne[3] != n_seqs) {
+        return false;
+    }
+    if (h.k_raw->ne[0] != 128 || h.k_raw->ne[1] != H || h.k_raw->ne[2] != r || h.k_raw->ne[3] != n_tok ||
+        h.k_sc->ne[0] != 128 || h.k_sc->ne[1] != H || h.k_sc->ne[2] != r || h.k_sc->ne[3] != n_tok ||
+        h.k_rs->ne[0] != 128 || h.k_rs->ne[1] != H || h.k_rs->ne[2] != n_steps || h.k_rs->ne[3] != n_seqs) {
+        return false;
+    }
+    const int64_t d_v = h.v_raw->ne[0];
+    if (d_v <= 0 || d_v >= 128 || d_v % 4 != 0 ||
+        h.v_raw->ne[1] != H || h.v_raw->ne[2] != r || h.v_raw->ne[3] != n_tok ||
+        h.v_pad->ne[0] != 128 || h.v_pad->ne[1] != H || h.v_pad->ne[2] != r || h.v_pad->ne[3] != n_tok ||
+        h.v_rs->ne[0] != 128 || h.v_rs->ne[1] != H || h.v_rs->ne[2] != n_steps || h.v_rs->ne[3] != n_seqs) {
+        return false;
+    }
+    h.d_v = d_v;
+
+    if (h.g_rs_in->ne[0] != H || h.g_rs_in->ne[1] != 1 || h.g_rs_in->ne[2] != n_tok || h.g_rs_in->ne[3] != 1 ||
+        h.g_pad->ne[0] != H || h.g_pad->ne[1] != r || h.g_pad->ne[2] != n_tok || h.g_pad->ne[3] != 1 ||
+        h.g_rs_out->ne[0] != 1 || h.g_rs_out->ne[1] != H || h.g_rs_out->ne[2] != n_steps || h.g_rs_out->ne[3] != n_seqs ||
+        h.beta_rs->ne[0] != 1 || h.beta_rs->ne[1] != H || h.beta_rs->ne[2] != n_steps || h.beta_rs->ne[3] != n_seqs) {
+        return false;
+    }
+    if (h.alpha->ne[0] != H || h.alpha->ne[1] != n_tok || h.alpha->ne[2] != 1 || h.alpha->ne[3] != 1 ||
+        h.add->ne[0] != H || h.add->ne[1] != n_tok || !ggml_are_same_shape(h.add, h.alpha) ||
+        !ggml_are_same_shape(h.sp, h.add) || !ggml_are_same_shape(h.mul, h.add) ||
+        h.mul->ne[2] != 1 || h.mul->ne[3] != 1) {
+        return false;
+    }
+    if (h.beta_raw->ne[0] != H*r || h.beta_raw->ne[1] != n_tok || h.beta_raw->ne[2] != 1 || h.beta_raw->ne[3] != 1 ||
+        !ggml_are_same_shape(h.beta_raw, h.beta_sig)) {
+        return false;
+    }
+    if (!ggml_is_contiguous(h.q_rs) || !ggml_is_contiguous(h.k_rs) || !ggml_is_contiguous(h.v_rs) ||
+        !ggml_is_contiguous(h.g_rs_out) || !ggml_is_contiguous(h.beta_rs) ||
+        h.beta_rs->nb[0] != sizeof(float) || h.beta_rs->nb[1] != sizeof(float) ||
+        h.beta_rs->nb[2] != (size_t) H*sizeof(float) || h.beta_rs->nb[3] != (size_t) H*n_steps*sizeof(float)) {
+        return false;
+    }
+
+    const int32_t q_pad_exp[8] = { 0, 0, 0, 0, (int32_t) (r - 1), 0, 0, 0 };
+    const int32_t g_pad_exp[8] = { 0, 0, 0, (int32_t) (r - 1), 0, 0, 0, 0 };
+    const int32_t v_pad_exp[8] = { 0, (int32_t) (128 - d_v), 0, 0, 0, 0, 0, 0 };
+    if (!ggml_cuda_pad_params_match(h.q_pad, q_pad_exp) || !ggml_cuda_pad_params_match(h.g_pad, g_pad_exp) ||
+        !ggml_cuda_pad_params_match(h.v_pad, v_pad_exp)) {
+        return false;
+    }
+
+    for (const ggml_tensor * t : { h.q_rn, h.q_sc, h.q_pad, h.q_rs, h.k_rn, h.k_sc, h.k_rs, h.v_pad, h.v_rs,
+                                   h.add, h.sp, h.mul, h.g_rs_in, h.g_pad, h.g_rs_out, h.beta_sig, h.beta_rs }) {
+        if (t->type != GGML_TYPE_F32) {
+            return false;
+        }
+    }
+    for (const ggml_tensor * t : { h.q_raw, h.k_raw, h.v_raw, h.alpha, h.dt, h.a, h.beta_raw }) {
+        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float)) {
+            return false;
+        }
+    }
+
+    if (ggml_get_op_params_f32(h.q_rn, 0) != ggml_get_op_params_f32(h.k_rn, 0) ||
+        ggml_get_op_params_f32(h.q_sc, 0) != ggml_get_op_params_f32(h.k_sc, 0) ||
+        ggml_get_op_params_f32(h.q_sc, 1) != 0.0f || ggml_get_op_params_f32(h.k_sc, 1) != 0.0f ||
+        h.q_raw->nb[1] != h.k_raw->nb[1] || h.q_raw->nb[3] != h.k_raw->nb[3] ||
+        !ggml_is_contiguous(h.dt) || !ggml_is_contiguous(h.a) ||
+        h.dt->ne[0] != H || ggml_nelements(h.dt) != H || h.a->ne[0] != H || ggml_nelements(h.a) != H ||
+        h.beta_raw->nb[1] != (size_t) H*r*sizeof(float) ||
+        h.alpha->nb[1] < (size_t) H*sizeof(float)) {
+        return false;
+    }
+
+    return true;
+}
+
 // gated delta net with its inputs (single gate):
 // RMS_NORM -> SCALE (q), RMS_NORM -> SCALE (k), ADD(alpha, dt) -> SOFTPLUS -> MUL(a) -> RESHAPE (gate), SIGMOID (beta),
 // GATED_DELTA_NET -> the stores of ggml_cuda_try_gdn_cache_fusion
+// householder: RMS_NORM -> SCALE -> PAD -> RESHAPE (q), RMS_NORM -> SCALE -> RESHAPE (k),
+// ADD -> SOFTPLUS -> MUL -> RESHAPE -> PAD -> RESHAPE (gate), SIGMOID -> RESHAPE (beta), GATED_DELTA_NET
+static int ggml_cuda_try_fuse_gdn_prologue_house(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static constexpr ggml_op ops[] = {
+        GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_PAD, GGML_OP_RESHAPE,
+        GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_RESHAPE,
+        GGML_OP_PAD, GGML_OP_RESHAPE,
+        GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_PAD, GGML_OP_RESHAPE,
+        GGML_OP_UNARY, GGML_OP_RESHAPE,
+    };
+    constexpr int n = sizeof(ops)/sizeof(ops[0]);
+
+    if (i + n + 1 > cgraph->n_nodes) {
+        return 0;
+    }
+    for (int k = 0; k < n; ++k) {
+        if (cgraph->nodes[i + k]->op != ops[k]) {
+            return 0;
+        }
+    }
+    ggml_tensor * gdn = cgraph->nodes[i + n];
+    if (gdn->op != GGML_OP_GATED_DELTA_NET) {
+        return 0;
+    }
+
+    ggml_cuda_gdn_prologue_house h;
+    if (!ggml_cuda_match_gdn_prologue_house(cgraph, i + n, h)) {
+        return 0;
+    }
+    if (cgraph->nodes[i + 0] != h.q_rn || cgraph->nodes[i + 1] != h.q_sc || cgraph->nodes[i + 2] != h.q_pad ||
+        cgraph->nodes[i + 3] != h.q_rs || cgraph->nodes[i + 4] != h.k_rn || cgraph->nodes[i + 5] != h.k_sc ||
+        cgraph->nodes[i + 6] != h.k_rs || cgraph->nodes[i + 7] != h.v_pad || cgraph->nodes[i + 8] != h.v_rs ||
+        cgraph->nodes[i + 9] != h.add || cgraph->nodes[i + 10] != h.sp || cgraph->nodes[i + 11] != h.mul ||
+        cgraph->nodes[i + 12] != h.g_rs_in || cgraph->nodes[i + 13] != h.g_pad || cgraph->nodes[i + 14] != h.g_rs_out ||
+        cgraph->nodes[i + 15] != h.beta_sig || cgraph->nodes[i + 16] != h.beta_rs) {
+        return 0;
+    }
+
+    if (ggml_cuda_info().devices[cuda_ctx->device].warp_size != 32) {
+        return 0;
+    }
+
+    const int64_t H      = h.q_rs->ne[1];
+    const int64_t r      = h.r;
+    const int64_t n_tok  = (h.q_rs->ne[2] / r) * h.q_rs->ne[3];
+    const int64_t n_task = n_tok * H * (r + 1);
+    if (n_task <= 0 || n_task > INT32_MAX) {
+        return 0;
+    }
+
+    const ggml_tensor * ins[]  = { h.q_raw, h.k_raw, h.v_raw, h.alpha, h.beta_raw };
+    const ggml_tensor * outs_t[] = { h.q_rs, h.k_rs, h.v_rs, h.g_rs_out, h.beta_rs };
+    for (const ggml_tensor * o : { h.q_rs, h.k_rs, h.v_rs }) {
+        if (!o->data || !ggml_cuda_is_aligned(o, 16)) {
+            return 0;
+        }
+    }
+    if (!h.g_rs_out->data || !h.beta_rs->data) {
+        return 0;
+    }
+    if (!h.q_raw->data || !h.k_raw->data || !h.v_raw->data || !h.alpha->data || !h.beta_raw->data ||
+        !h.dt->data || !h.a->data ||
+        !ggml_cuda_is_aligned(h.q_raw, 16) || !ggml_cuda_is_aligned(h.k_raw, 16) || !ggml_cuda_is_aligned(h.v_raw, 16)) {
+        return 0;
+    }
+    for (const ggml_tensor * o : outs_t) {
+        for (const ggml_tensor * in : ins) {
+            if (ggml_cuda_tensors_overlap(o, in)) {
+                return 0;
+            }
+        }
+    }
+
+    int idxs[17];
+    int outs[5];
+    ggml_op ops_sub[17];
+    for (int k = 0; k < n; ++k) {
+        idxs[k]    = i + k;
+        ops_sub[k] = ops[k];
+    }
+    outs[0] = i + 3;
+    outs[1] = i + 6;
+    outs[2] = i + 8;
+    outs[3] = i + 14;
+    outs[4] = i + 16;
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n, ops_sub, outs, 5)) {
+        return 0;
+    }
+
+    ggml_cuda_gdn_house_prologue p = {};
+    p.q        = (const float *) h.q_raw->data;
+    p.k        = (const float *) h.k_raw->data;
+    p.v        = (const float *) h.v_raw->data;
+    p.alpha    = (const float *) h.alpha->data;
+    p.beta     = (const float *) h.beta_raw->data;
+    p.dt       = (const float *) h.dt->data;
+    p.a        = (const float *) h.a->data;
+    p.q_out    = (float *) h.q_rs->data;
+    p.k_out    = (float *) h.k_rs->data;
+    p.v_out    = (float *) h.v_rs->data;
+    p.g_out    = (float *) h.g_rs_out->data;
+    p.beta_out = (float *) h.beta_rs->data;
+    p.H        = H;
+    p.d        = h.q_rs->ne[0];
+    p.d_v      = h.d_v;
+    p.r        = r;
+    p.n_tok    = n_tok;
+    p.q_head   = h.q_raw->nb[1]/sizeof(float);
+    p.q_tok    = h.q_raw->nb[3]/sizeof(float);
+    p.k_head   = h.k_raw->nb[1]/sizeof(float);
+    p.k_step   = h.k_raw->nb[2]/sizeof(float);
+    p.k_tok    = h.k_raw->nb[3]/sizeof(float);
+    p.v_head   = h.v_raw->nb[1]/sizeof(float);
+    p.v_step   = h.v_raw->nb[2]/sizeof(float);
+    p.v_tok    = h.v_raw->nb[3]/sizeof(float);
+    p.sa_head  = h.alpha->nb[0]/sizeof(float);
+    p.sa_tok   = h.alpha->nb[1]/sizeof(float);
+    p.eps      = ggml_get_op_params_f32(h.q_rn, 0);
+    p.qk_scale = ggml_get_op_params_f32(h.q_sc, 0);
+
+    ggml_cuda_op_gdn_house_prologue(*cuda_ctx, p);
+    return n - 1;
+}
+
 static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (i + 3 <= cgraph->n_nodes && cgraph->nodes[i]->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 2]->op == GGML_OP_PAD) {
+        if (int n = ggml_cuda_try_fuse_gdn_prologue_house(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
     static constexpr ggml_op ops[] = {
         GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL,
         GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_GATED_DELTA_NET,
@@ -1910,6 +2229,30 @@ static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx,
 static void ggml_cuda_gather_gdn_prologue(ggml_cgraph * cgraph, int gdn_idx, ggml_backend_graph_optimize_params * params) {
     ggml_tensor * gdn = cgraph->nodes[gdn_idx];
     if (gdn->op != GGML_OP_GATED_DELTA_NET) {
+        return;
+    }
+
+    ggml_cuda_gdn_prologue_house h;
+    if (ggml_cuda_match_gdn_prologue_house(cgraph, gdn_idx, h)) {
+        std::vector<int> moved;
+        for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{
+                 h.q_rn, h.q_sc, h.q_pad, h.q_rs, h.k_rn, h.k_sc, h.k_rs,
+                 h.v_pad, h.v_rs,
+                 h.add, h.sp, h.mul, h.g_rs_in, h.g_pad, h.g_rs_out, h.beta_sig, h.beta_rs }) {
+            const int idx = ggml_cuda_node_idx(cgraph, t, moved.empty() ? gdn_idx - 256 : moved.back() + 1, gdn_idx);
+            if (idx < 0) {
+                return;
+            }
+            moved.push_back(idx);
+        }
+        if (ggml_cuda_gather_nodes(cgraph, moved, gdn_idx, nullptr)) {
+            for (ggml_tensor * t : { h.q_raw, h.k_raw, h.v_raw, h.alpha, h.beta_raw }) {
+                params->add_alloc_dep(params->user_data, t, gdn);
+                if (t->view_src) {
+                    params->add_alloc_dep(params->user_data, t->view_src, gdn);
+                }
+            }
+        }
         return;
     }
 

@@ -33,6 +33,36 @@ struct ggml_cuda_gated_delta_net_prologue {
     const float * a;             // [H]
 };
 
+// fused householder prologue: q/k l2 norm + scale, value padding, gate softplus and beta
+// sigmoid, writing the r sub-steps per token in the layout the GDN kernel takes
+struct ggml_cuda_gdn_house_prologue {
+    const float * q;
+    const float * k;
+    const float * v;
+    const float * alpha;
+    const float * beta;
+    const float * dt;
+    const float * a;
+    float *       q_out;
+    float *       k_out;
+    float *       v_out;
+    float *       g_out;
+    float *       beta_out;
+    int64_t       H;
+    int64_t       d;
+    int64_t       d_v;
+    int64_t       r;
+    int64_t       n_tok;
+    int64_t       q_head, q_tok;
+    int64_t       k_head, k_step, k_tok;
+    int64_t       v_head, v_step, v_tok;
+    int64_t       sa_head, sa_tok;
+    float         eps;
+    float         qk_scale;
+};
+
+void ggml_cuda_op_gdn_house_prologue(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_house_prologue & p);
+
 // whether dst with these fused stores runs the kernel that takes the tokens one by one, the only one with a prologue
 bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache & cache);
 

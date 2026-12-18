@@ -660,3 +660,69 @@ void ggml_cuda_op_gated_delta_net_prologue(
         ggml_cuda_gated_delta_net_prologue pro) {
     ggml_cuda_op_gated_delta_net_impl(ctx, dst, &cache, &pro);
 }
+
+// one warp per task: n_tok*H q rows, then n_tok*H*r k/value/gate/beta rows
+static __global__ void gdn_house_prologue_cuda(ggml_cuda_gdn_house_prologue p) {
+    const int lane = threadIdx.x;
+    const int64_t task = blockIdx.x;
+    const int64_t n_q = p.n_tok * p.H;
+
+    if (task < n_q) {
+        const int64_t tok = task / p.H;
+        const int64_t h   = task % p.H;
+        const float * q_row = p.q + tok * p.q_tok + h * p.q_head;
+        const float scale = gdn_rms_norm_scale(q_row, lane, p.eps);
+        const float4 x = ((const float4 *) q_row)[lane];
+        for (int64_t rr = 0; rr < p.r; ++rr) {
+            float4 y = { 0.0f, 0.0f, 0.0f, 0.0f };
+            if (rr == p.r - 1) {
+                y.x = (scale * x.x) * p.qk_scale;
+                y.y = (scale * x.y) * p.qk_scale;
+                y.z = (scale * x.z) * p.qk_scale;
+                y.w = (scale * x.w) * p.qk_scale;
+            }
+            ((float4 *) (p.q_out + ((tok * p.r + rr) * p.H + h) * p.d))[lane] = y;
+        }
+        return;
+    }
+
+    const int64_t idx = task - n_q;
+    const int64_t h   = idx % p.H;
+    const int64_t tmp = idx / p.H;
+    const int64_t rr  = tmp % p.r;
+    const int64_t tok = tmp / p.r;
+
+    const float * k_row = p.k + tok * p.k_tok + h * p.k_head + rr * p.k_step;
+    const float scale = gdn_rms_norm_scale(k_row, lane, p.eps);
+    const float4 kx = ((const float4 *) k_row)[lane];
+    float4 ky;
+    ky.x = (scale * kx.x) * p.qk_scale;
+    ky.y = (scale * kx.y) * p.qk_scale;
+    ky.z = (scale * kx.z) * p.qk_scale;
+    ky.w = (scale * kx.w) * p.qk_scale;
+    ((float4 *) (p.k_out + idx * p.d))[lane] = ky;
+
+    float4 vy = { 0.0f, 0.0f, 0.0f, 0.0f };
+    if (lane < p.d_v / 4) {
+        vy = ((const float4 *) (p.v + tok * p.v_tok + h * p.v_head + rr * p.v_step))[lane];
+    }
+    ((float4 *) (p.v_out + idx * p.d))[lane] = vy;
+
+    if (lane == 0) {
+        p.beta_out[idx] = 1.0f / (1.0f + expf(-p.beta[idx]));
+        float g = 0.0f;
+        if (rr == 0) {
+            const float alpha = p.alpha[tok * p.sa_tok + h * p.sa_head] + p.dt[h];
+            g = ((alpha > 20.0f) ? alpha : log1pf(expf(alpha))) * p.a[h];
+        }
+        p.g_out[idx] = g;
+    }
+}
+
+void ggml_cuda_op_gdn_house_prologue(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_house_prologue & p) {
+    const int64_t n_tasks = p.n_tok * p.H * (p.r + 1);
+    GGML_ASSERT(n_tasks > 0 && n_tasks <= INT32_MAX);
+    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(
+            dim3((unsigned) n_tasks, 1, 1), dim3(32, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(gdn_house_prologue_cuda, lp, p);
+}
